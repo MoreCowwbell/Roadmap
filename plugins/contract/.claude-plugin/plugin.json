@@ -1,0 +1,8 @@
+{
+  "name": "contract",
+  "description": "Contract-first harness for long autonomous builds",
+  "author": {
+    "name": "MoreCowwbell"
+  },
+  "license": "MIT"
+}

@@ -1,0 +1,29 @@
+{
+  "name": "cowwbell",
+  "owner": {
+    "name": "MoreCowwbell"
+  },
+  "description": "Roadmap and the three plugins it leans on: roadgit, roadwiki, contract",
+  "plugins": [
+    {
+      "name": "roadmap",
+      "source": "./plugins/roadmap",
+      "description": "Phased parallel builds across git worktrees"
+    },
+    {
+      "name": "roadgit",
+      "source": "./plugins/roadgit",
+      "description": "Git flow ladder: branch, PR, merge, release"
+    },
+    {
+      "name": "roadwiki",
+      "source": "./plugins/roadwiki",
+      "description": "Repo-local wiki: init, compile, check"
+    },
+    {
+      "name": "contract",
+      "source": "./plugins/contract",
+      "description": "Contract-first harness for long autonomous builds"
+    }
+  ]
+}

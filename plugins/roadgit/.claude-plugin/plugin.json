@@ -1,0 +1,17 @@
+{
+  "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
+  "name": "roadgit",
+  "description": "State-aware git ladder: /roadgit takes the single next step (commit, push, PR, merge on confirmation, fast-forward the trunk) against the configured trunk (git config roadmap.trunk, main otherwise); /roadgit:go climbs the whole ladder with the merge pre-approved; /roadgit:release merges the trunk into main on confirmation, the only path to main in a trunk repo; /roadgit:vtag cuts a two-part V-tag; /roadgit:prod moves the prod tag; /roadgit:integrate merges parallel worktree branches onto one integration branch and, once the trunk has the work, removes the merged worktrees. Never deletes branches.",
+  "author": {
+    "name": "MoreCowwbell"
+  },
+  "license": "MIT",
+  "skills": [
+    "./skills/roadgit",
+    "./skills/go",
+    "./skills/vtag",
+    "./skills/prod",
+    "./skills/integrate",
+    "./skills/release"
+  ]
+}

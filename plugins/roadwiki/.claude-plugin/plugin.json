@@ -1,0 +1,14 @@
+{
+  "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
+  "name": "roadwiki",
+  "description": "Repo-local wiki that travels with git: install it (init), file raw notes into pages (compile), and query it (check).",
+  "author": {
+    "name": "MoreCowwbell"
+  },
+  "license": "MIT",
+  "skills": [
+    "./skills/check",
+    "./skills/init",
+    "./skills/compile"
+  ]
+}

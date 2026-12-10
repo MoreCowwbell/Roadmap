@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Roadmap board</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/board.css">
+</head>
+<body>
+<main class="rm">
+  <nav id="tabs" class="tabs" hidden></nav>
+  <header id="strip" class="top"></header>
+  <div id="error" class="err" hidden></div>
+  <div id="banner" class="banner" hidden></div>
+  <section id="running" class="running" hidden></section>
+  <div id="layout" class="layout">
+    <section id="board" class="board">
+      <svg id="links" class="links" aria-hidden="true"></svg>
+    </section>
+    <aside id="drawer" class="drawer" hidden></aside>
+  </div>
+  <footer class="foot">
+    <span id="parked" class="dim"></span>
+    <span id="conn" class="dim"></span>
+  </footer>
+</main>
+<script src="/board.js"></script>
+</body>
+</html>
