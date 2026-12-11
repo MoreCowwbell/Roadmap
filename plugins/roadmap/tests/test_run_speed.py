@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))  # the tests folder is 
 import roadmap_state as rs  # noqa: E402
 from test_roadmap_state import (  # noqa: E402
     FAKE_COMPANION, HANDOFF, REPORTS, _codex_slice, _fake_codex, _relaunch, _row, make_repo, make_state, needs_git,
-    run_cli, watched_slice,
+    run_cli, watched_slice, _gone_pid as _dead_pid, git as _git,
 )
 
 JOB = "task-fake01-abc123"
@@ -192,12 +192,6 @@ def test_codex_dead_worker_is_cancelled_and_started_again(tmp_path: Path, monkey
     assert 14 < old.record()["limit_min"] <= 15, old.record()["limit_min"]  # minutes, not seconds
     assert result["adopted"] is False
     assert (tmp_path / "b" / "scratch" / "expired.md").read_text(encoding="utf-8").strip() == "OK"
-
-
-def _dead_pid() -> int:
-    gone = subprocess.Popen([sys.executable, "-c", "pass"])
-    gone.wait()
-    return gone.pid
 
 
 @pytest.mark.parametrize("taken_up", [False, True])
@@ -681,12 +675,6 @@ def test_log_refuses_the_codex_line() -> None:
 # --------------------------------------------------------------------------
 # the integration tip's verdict: `integrate tip` (step 6, slice 2, task 6)
 # --------------------------------------------------------------------------
-
-
-def _git(cwd: Path, *args: str) -> str:
-    return subprocess.run(
-        ["git", *args], cwd=cwd, capture_output=True, encoding="utf-8", errors="replace", check=True
-    ).stdout.strip()
 
 
 class Wave:

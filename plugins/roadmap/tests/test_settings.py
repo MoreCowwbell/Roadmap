@@ -1,4 +1,4 @@
-"""Tests for settings: roadmap's five settings, their layers and the worktree location."""
+"""Tests for settings: roadmap's six settings, their layers and the worktree location."""
 
 from __future__ import annotations
 

@@ -97,7 +97,7 @@ A dirty tree or a foreign checkout: report only.
      `preview_url` is set, and ` Look at: <look_at>.` when `look_at` is not empty. Once it matches: `/roadmap:status tick <id>`, then `/roadmap:done`.
 6. Flagged leads (`flags` holds `stale`, `orphaned`, `lead-lost`, `gone` or `no-base-sha`):
    `<id> <flags> <age_min>m`, with the one line of what `/roadmap:run` does about it:
-   - `stale` with a live lead: message it once; relaunch once its age passes twice `stale-after`.
+   - `stale` with a live lead: message it once; relaunch once its age passes twice `stale-after`, unless it is extended.
    - `lead-lost`: relaunch at once, uncounted (`--cause session-end`), without waiting for
      `stale`.
    - `orphaned` without `lead-lost`, not `stale`: wait; someone may still be working there.

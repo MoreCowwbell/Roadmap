@@ -119,7 +119,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import doctor  # noqa: E402
 import settings  # noqa: E402
 from plugin_paths import (  # noqa: E402
-    PluginMissing, RoadmapError, cli_entries, config_dir, data_dir, data_option, plugin_path, set_data_option,
+    PluginMissing, RoadmapError, config_dir, data_dir, data_option, plugin_path, set_data_option,
 )
 
 # the gitstate API this script is written against; roadgit's gitstate.API_VERSION must equal it
@@ -1076,7 +1076,6 @@ def append_log(state: State, text: str, now: datetime | None = None) -> None:
 # `- YYYY-MM-DD HH:MM ` stamp.
 
 LOG_STAMP = r"^- (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) "
-GO_SECTIONS: tuple[str, ...] = ("planning", "run")
 GO_LOG_RE = re.compile(LOG_STAMP + r"go: (?:on section=(planning|run)|off)$")
 GO_TOOK_LOG_RE = re.compile(LOG_STAMP + r"go took: (\S.*)$")
 MODELS_LOG_RE = re.compile(
@@ -2588,7 +2587,6 @@ def pause_retry_passed(pause: dict[str, Any], now: datetime) -> bool:
 CUT_TEXT_MAX = 300  # a question or a recommendation: one line, at most this many characters
 CUT_RESOLVING_RE = re.compile(r"cut: resolving ([^\s:]+)")
 CUT_QUESTION_RE = re.compile(r"cut conflict: ([^\s:]+): (.+?) Recommended: (.+); owner: user")
-CUT_STATES = ("resolving", "question")
 CUT_STOP_MAX = 600  # the reason of a stopped cut: `cut-check`'s findings, paths included, cut to this
 CUT_STOPPED_RE = re.compile(r"cut stopped: (.+); owner: user")
 CUT_NO_REPORT_QUESTION = "The agent that merges {branch} into this slice's branch gave no usable report twice."
@@ -2997,6 +2995,11 @@ def gather_status(
             plan_root=root, plan_ref=trunk_ref, now=clock,
         )
 
+    def extended_until(name: str, age: int | None) -> float | None:
+        if age is None or age <= stale_after:  # only a silent agent is ever extended: no file to read
+            return None
+        return extension_until(home, state.slug, name, age, clock)
+
     # two passes: merged first, so deps_merged sees every merged slice regardless of table order
     facts_by_id = {row["id"]: facts_for(row) for row in state.slices}
     merged_ids = {sid for sid, f in facts_by_id.items() if f["merged"]}
@@ -3026,6 +3029,8 @@ def gather_status(
                 row, f, stale_after, live_ids, watcher["live"],
                 lease_grace(_minute_stamp(row["started"]) if row["started"] else None, lease, clock),
             ),
+            # the end (epoch seconds) of a watchdog extension that runs now, else None
+            "extended_until": extended_until(f"lead-{row['id']}", f["age_min"]) if status == "building" else None,
             "age_min": f["age_min"], "pr": f["pr"] if f["pr"] == "unknown" else (pr or None),
             "pr_number": pr.get("number") if pr else None, "pr_url": pr.get("url") if pr else None,
             "deps_merged": f["deps_merged"],
@@ -3133,6 +3138,11 @@ def gather_status(
         state, statuses, bool(watcher["live"]), clock, {item["id"]: item["age_min"] for item in slices},
         lease["written"] if lease is not None else None, {item["id"]: item["helpers"] for item in slices},
     )
+    lead_extended = {item["id"]: item["extended_until"] for item in slices}
+    for entry in payload["agents"]:
+        entry["extended_until"] = (
+            lead_extended.get(entry["subject"]) if entry["role"] == "lead" else extended_until(entry["name"], entry["age"])
+        )
     integration = integration_steps(state)
     if integration is not None:  # the header wave's steps, parsed from the Log; absent when none ran this round
         payload["integration"] = integration
@@ -3368,7 +3378,6 @@ def _read_claude_md(path: Path) -> tuple[str, str]:
 
 MARKER_KEY = "roadmap.open"
 REGISTRY_LOCK_WAIT_S = 5.0
-REGISTRY_KEYS: tuple[str, ...] = ("repo", "slug", "status", "home", "tune_round", "updated")
 
 
 def _marker_config(root: Path) -> Path | None:
@@ -5448,7 +5457,7 @@ def _settings_object(path: Path) -> tuple[dict[str, Any] | None, str | None]:
         data = json.loads(path.read_bytes().decode("utf-8-sig"))
     except OSError as exc:
         return None, f"cannot be read ({exc.strerror or exc})"
-    except (UnicodeDecodeError, ValueError):
+    except ValueError:
         return None, "does not parse as JSON"
     if not isinstance(data, dict):
         return None, f"is not a JSON object (it holds a {type(data).__name__})"
@@ -8284,6 +8293,11 @@ AGENT_REPORT_KINDS = {  # the closing report each role ends with (merge-forward 
 AGENT_REPORT_MAX = 300  # a report text in an end line: one line of at most this many characters (longer: cut)
 AGENT_BUSY_MAX = 120  # minutes a hold may last at most
 AGENT_HOLD_VERSION = 1
+EXTEND_MAX_MIN = 60  # minutes one watchdog extension lasts at most
+EXTENSIONS_MAX = 2  # extensions per silent stretch
+AGENT_EXTENSION_VERSION = 1
+ACTIVITY_WINDOW_MIN = 15  # an agent's own output this recent is extended instead of stopped
+ACTIVITY_TAIL_BYTES = 256 * 1024  # what is read of an activity file, from its end
 
 
 def agent_name(role: str, subject: str) -> str:
@@ -8744,6 +8758,204 @@ def agent_busy(cwd: Path, name: str, minutes: str, slug: str, now: float | None 
     return {"name": name, "slug": state.slug, "minutes": count, "until": until, "hold": path.as_posix()}
 
 
+# `agent extend`: bounded extra time for a silent agent. It never changes the agent's age: while it runs
+# the watcher says nothing about the agent and the kill is refused
+
+def agent_extension_path(home: Path, slug: str, name: str) -> Path:
+    """Beside the hold (`agent_hold_path`): `roadmap-watch-<key>-<slug>.extend-<name>.json`."""
+    watch = watch_state_path(home, slug)
+    return watch.with_name(f"{watch.stem}.extend-{name}.json")
+
+
+def read_agent_grants(path: Path) -> list[dict[str, Any]]:
+    """The file's grants, `[{set, until, by}]`; [] when it is missing or cannot be parsed. No grant ends
+    later than EXTEND_MAX_MIN after its start, whatever the file says."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, dict) or data.get("version") != AGENT_EXTENSION_VERSION or not isinstance(data.get("grants"), list):
+        return []
+    grants: list[dict[str, Any]] = []
+    for grant in data["grants"]:
+        given = _lease_seconds(grant.get("set")) if isinstance(grant, dict) else None
+        until = _lease_seconds(grant.get("until")) if isinstance(grant, dict) else None
+        if given is None or until is None:
+            return []
+        grants.append({"set": given, "until": min(until, given + EXTEND_MAX_MIN * 60), "by": str(grant.get("by", ""))})
+    return grants
+
+
+def silent_age(state: State, name: str, clock: float) -> int | None:
+    """The age the watchdog counts for a running agent: `lead-<id>` from its row, any other name from its
+    open record. RoadmapError for a name that is neither."""
+    for row in state.slices:
+        if name == f"lead-{row['id']}" and row["lead-id"] and row["worktree"]:
+            return heartbeat_age(Path(row["worktree"]), row["id"], now=clock, started=row["started"])
+    record = agent_records(state).get(name)
+    if record is None or not record["open"]:
+        raise RoadmapError(f"agent: {name!r} is neither a slice's lead nor an agent with an open record")
+    return agent_age(state, record, clock)
+
+
+def _stretch_grants(path: Path, age: int | None, clock: float) -> list[dict[str, Any]]:
+    """The grants given since the last sign of life (`age` minutes before `clock`, a whole number: one
+    minute of tolerance). An older grant belongs to an earlier silent stretch, or to a predecessor."""
+    if age is None:
+        return []
+    last_sign = clock - age * 60
+    return [grant for grant in read_agent_grants(path) if grant["set"] > last_sign - 60]
+
+
+def extension_until(home: Path, slug: str, name: str, age: int | None, clock: float) -> float | None:
+    """The end (epoch seconds) of the extension that runs now, else None."""
+    try:
+        grants = _stretch_grants(agent_extension_path(home, slug, name), age, clock)
+    except (gs.GitStateError, OSError):  # home is gone: no watch folder to key by
+        return None
+    until = max((grant["until"] for grant in grants), default=0.0)
+    return until if until > clock else None
+
+
+def agent_extend(state: State, name: str, minutes: int, by: str, now: float | None = None) -> dict[str, Any]:
+    """`agent extend <name> --for <minutes>`: the agent answered that it needs `minutes` more (`by`
+    `reply`), or it was seen at work (`by` `activity`). At most EXTEND_MAX_MIN minutes each and
+    EXTENSIONS_MAX per silent stretch. Refused, with nothing written, for an agent that is not silent past
+    `stale-after` and once none is left. Writes no state file."""
+    if minutes < 1:
+        raise RoadmapError(f"agent extend: --for is a whole number of minutes, 1 or more, not {minutes}")
+    clock = time.time() if now is None else now
+    home = Path(state.header["home"])
+    age = silent_age(state, name, clock)  # refuses an unknown name before it reaches a path
+    path = agent_extension_path(home, state.slug, name)
+    grants = _stretch_grants(path, age, clock)
+    count = min(minutes, EXTEND_MAX_MIN)
+    reason = ""
+    if age is None or age <= parse_duration(state.header["stale-after"]):
+        reason = "not silent"
+    elif len(grants) >= EXTENSIONS_MAX:
+        reason = "no extension left"
+    if not reason:
+        grants.append({"set": clock, "until": clock + count * 60, "by": by})
+        _write_watch_file(path, json.dumps({"version": AGENT_EXTENSION_VERSION, "name": name, "grants": grants}))
+    until = max((grant["until"] for grant in grants), default=0.0)
+    return {
+        "name": name, "granted": not reason, "minutes": 0 if reason else count,
+        "until": until if until > clock else None, "used": len(grants), "reason": reason,
+    }
+
+
+# the last check before a kill. Claude Code's activity files are its internal format: extra evidence
+# only, so anything missing, unreadable or unknown is no evidence, never an error
+
+def _activity_metas(folder: Path) -> list[tuple[Path, dict[str, Any]]]:
+    """Each activity file whose `agent-<id>.meta.json` in `folder` can be read, with that description."""
+    found: list[tuple[Path, dict[str, Any]]] = []
+    try:
+        metas = list(folder.glob("agent-*.meta.json"))
+    except OSError:
+        return found
+    for meta in metas:
+        try:
+            data = json.loads(meta.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            found.append((meta.with_name(meta.name[:-len(".meta.json")] + ".jsonl"), data))
+    return found
+
+
+def _activity_files(home: Path, name: str) -> list[Path]:
+    """The activity files of every agent started as `name` by a session of `home`, in
+    `<config>/projects/<home's path, each other character a hyphen>/<session>/subagents/`. A teammate's is
+    `agent-a<name>-<16 hex>.jsonl`; a headless session's is `agent-a<16 hex>.jsonl`, and only the
+    `.meta.json` beside it holds the `name`."""
+    project = config_dir() / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(home))
+    whole = re.compile(rf"agent-a{re.escape(name)}-[0-9a-f]{{16}}\.jsonl")  # never `api-v2` for `api`
+    try:
+        folders = list(project.glob("*/subagents"))
+        found = {path for folder in folders for path in folder.glob("agent-a*.jsonl") if whole.fullmatch(path.name)}
+    except OSError:
+        return []
+    found |= {path for folder in folders for path, meta in _activity_metas(folder) if meta.get("name") == name}
+    return sorted(found)
+
+
+def _helper_files(home: Path, lead: str) -> list[Path]:
+    """The activity files of the agents that `lead` started itself. A helper has no name (Claude Code refuses
+    one from a teammate): its `.meta.json` names its parent's file in `parentAgentId`."""
+    found: list[Path] = []
+    for path in _activity_files(home, lead):
+        parent = path.stem[len("agent-"):]
+        found += [helper for helper, meta in _activity_metas(path.parent) if meta.get("parentAgentId") == parent]
+    return found
+
+
+def _last_output(paths: list[Path], since: float | None) -> float | None:
+    """The newest timestamp, at or after `since`, of an `assistant` entry in these files: the agent's own
+    output. Never the file's change time and never a `user` entry (the nudge itself arrives as one), nor an
+    `assistant` entry that only reports a failed request (`isApiErrorMessage`)."""
+    stamps: list[float] = []
+    for path in paths:
+        try:
+            with path.open("rb") as handle:
+                start = max(0, handle.seek(0, os.SEEK_END) - ACTIVITY_TAIL_BYTES)
+                handle.seek(start)
+                lines = handle.read().split(b"\n")
+        except OSError:
+            continue
+        for line in lines[1:] if start else lines:  # a read from the middle starts inside a line
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict) or entry.get("type") != "assistant" or entry.get("isApiErrorMessage"):
+                continue
+            stamp = _iso_stamp(entry["timestamp"]) if isinstance(entry.get("timestamp"), str) else None
+            if stamp is not None and (since is None or stamp >= since):
+                stamps.append(stamp)
+    return max(stamps, default=None)
+
+
+def last_activity(home: Path, name: str, since: float | None) -> float | None:
+    """When the agent `name` last put out something of its own, at or after `since`; None without evidence."""
+    return _last_output(_activity_files(home, name), since)
+
+
+def agent_check(state: State, name: str, now: float | None = None) -> dict[str, Any]:
+    """`agent check <name>`: may this agent be stopped for its silence? `alive`: its age is not past twice
+    `stale-after`. `extended`: an extension runs, or its own output (for a lead also its helpers', while its
+    checklist shows one open) is at most ACTIVITY_WINDOW_MIN old and one extension was left for it. `stop`:
+    everything else. Writes no state file."""
+    clock = time.time() if now is None else now
+    home = Path(state.header["home"])
+    age = silent_age(state, name, clock)
+
+    def answer(verdict: str, reason: str, until: float | None = None) -> dict[str, Any]:
+        return {"name": name, "verdict": verdict, "age": age, "until": until, "reason": reason}
+
+    if age is None or age <= 2 * parse_duration(state.header["stale-after"]):
+        return answer("alive", "not silent past twice stale-after")
+    running = extension_until(home, state.slug, name, age, clock)
+    if running is not None:
+        return answer("extended", "an extension runs", running)
+    row = next((row for row in state.slices if name == f"lead-{row['id']}"), None)
+    started = row["started"] if row is not None else agent_records(state)[name]["since"]
+    seen = [last_activity(home, name, _iso_stamp(started) if started else None)]
+    if row is not None:
+        helpers = checklist_helpers(Path(row["worktree"]), row["id"], row["started"])
+        if helpers:
+            first = min((stamp for stamp in (_minute_stamp(item["since"]) for item in helpers) if stamp), default=None)
+            seen.append(_last_output(_helper_files(home, name), first))
+    latest = max((stamp for stamp in seen if stamp is not None), default=None)
+    if latest is None or clock - latest > ACTIVITY_WINDOW_MIN * 60:
+        return answer("stop", f"no output of its own in the last {ACTIVITY_WINDOW_MIN} minutes")
+    given = agent_extend(state, name, EXTEND_MAX_MIN, "activity", now=clock)
+    if not given["granted"]:
+        return answer("stop", given["reason"])
+    return answer("extended", f"output of its own {max(0, int((clock - latest) // 60))}m ago", given["until"])
+
+
 # --------------------------------------------------------------------------
 # relaunch: the one place a lead's replacement is counted, capped and guarded
 # --------------------------------------------------------------------------
@@ -8867,7 +9079,8 @@ def relaunch(
     heartbeat clock) and one Log line names the cause; only `stalled` adds to `relaunches`, and a
     third is refused as a stop (`blocked="third relaunch due"`, saved before the refusal). A
     `stalled` relaunch does nothing and says so while `started` is younger than `stale-after`
-    (asked twice), and is refused while a process whose command line names the worktree still
+    (asked twice), answers `extended` and changes nothing while the lead has an extension or gets one for
+    its recent output (`agent_check`), and is refused while a process whose command line names the worktree still
     runs (`snapshot`, default `_process_snapshot`; a list that cannot be read skips the check and
     says so; working folders are not seen). That refusal ends once the row's heartbeat age is
     past PROCESS_REFUSAL_STALE_AFTERS times `stale-after`: then it is a stop, `blocked="process
@@ -8891,7 +9104,8 @@ def relaunch(
     if pause is not None and pause not in PAUSE_KINDS:
         raise RoadmapError(f"--pause {pause!r} not in {', '.join(PAUSE_KINDS)}")
     row = slice_row(state, slice_id)
-    moment = (now or datetime.now()).replace(second=0, microsecond=0)
+    instant = now or datetime.now()
+    moment = instant.replace(second=0, microsecond=0)
     current = pause_of(row["blocked"])
     if row["blocked"] and current is None:
         raise RoadmapError(
@@ -8958,6 +9172,15 @@ def relaunch(
                 "started": row["started"], "relaunches": relaunches,
                 "note": f"slice {slice_id} was relaunched already at {row['started']}, less than {stale_after}m ago;"
                         " nothing changed",
+            }
+        # the last check before a kill, on the unrounded time: rounded down, the age could be a minute under
+        # the one the watcher printed. A row not past twice `stale-after` (`alive`) goes on as asked
+        last_check = agent_check(state, f"lead-{slice_id}", now=instant.timestamp())
+        if last_check["verdict"] == "extended":
+            return {
+                "id": slice_id, "cause": cause, "relaunched": False, "done_already": False, "extended": True,
+                "until": last_check["until"], "relaunches": relaunches,
+                "note": f"the lead of {slice_id} has more time ({last_check['reason']}); nothing changed",
             }
         snap = (snapshot or _process_snapshot)(set())
         if snap is None:
@@ -9043,7 +9266,8 @@ def watch_once(
     `dead`), `printed` (epoch seconds of that stage's last line) and `seen` (last
     signature). The age alone sets the stage: a rise prints the new stage at once, the same
     stage is said again every WATCH_REPEAT_S, a fall to a lower stage prints that stage, and
-    a fall to none prints one `heartbeat`. Never writes the state file, and takes no process list
+    a fall to none prints one `heartbeat`. While an extension runs (`extended_until`) no stage is
+    printed, and the first poll after its end prints the age's stage at once. Never writes the state file, and takes no process list
     (it reads no `launcher`, `mine` or `spoken`)."""
     clock = time.time() if now is None else now
     if use_gh:
@@ -9069,6 +9293,8 @@ def watch_once(
             if stage == "" and held:
                 events.append(f"heartbeat id={sid} {shown}")
                 record.update(stage="", printed=0.0)
+            elif item["extended_until"] is not None:
+                record["printed"] = 0.0  # silent while it runs; the first poll after it speaks at once
             elif stage and (stage != held or clock - float(record.get("printed", 0.0)) >= WATCH_REPEAT_S):
                 events.append(f"{stage} id={sid} {shown}")
                 record.update(stage=stage, printed=clock)
@@ -9086,7 +9312,7 @@ def watch_agents(
     """The agents of a poll that are not leads (planners, the integrator, the librarian, the cut agent,
     merge-forward), by the leads' rules: `stale agent <name> age=<n>m` past `stale_after`, `dead agent
     <name> age=<n>m` past twice it, each said again every WATCH_REPEAT_S, and one `heartbeat agent <name>`
-    when a sign of life ends a stage. A record is keyed `agent_watch_key(name, attempt)`: a new attempt
+    when a sign of life ends a stage; an extension silences them as it does a lead. A record is keyed `agent_watch_key(name, attempt)`: a new attempt
     starts clean, and the record of an agent that has ended or been replaced is dropped without a line."""
     live: set[str] = set()
     events: list[str] = []
@@ -9103,6 +9329,8 @@ def watch_agents(
         if stage == "" and held:
             events.append(f"heartbeat agent {entry['name']} {shown}")
             record.update(stage="", printed=0.0)
+        elif entry.get("extended_until") is not None:
+            record["printed"] = 0.0  # as for a lead
         elif stage and (stage != held or clock - float(record.get("printed", 0.0)) >= WATCH_REPEAT_S):
             events.append(f"{stage} agent {entry['name']} {shown}")
             record.update(stage=stage, printed=clock)
@@ -9199,7 +9427,7 @@ def load_watch_state(path: Path) -> dict[str, dict[str, Any]]:
                 "seen": str(record.get("seen", "")),
             }
         return slices
-    except (OSError, json.JSONDecodeError, AttributeError, TypeError, ValueError):
+    except (OSError, AttributeError, TypeError, ValueError):
         return {}
 
 
@@ -9493,7 +9721,6 @@ REPORT_WIKI_RE: dict[str, re.Pattern[str]] = {
 }
 REPORT_WIKI_FORMAT = {"planner": "<n> searches, <n> cited", "lead": "<n> cited, <n> opened"}
 SKIPPED_ITEM_RE = re.compile(r"^(?P<note>.+?)\s*\((?P<reason>.*)\)$")
-REPORT_HEADING, REPORT_KEYS = REPORT_SPECS["lead"]
 REPORT_STATUSES = ("done", "blocked")
 # the planner's `codex:` line: never a silent skip
 CODEX_REPORT_RE = re.compile(r"^(folded \d+, rejected \d+|off|failed: .+)$")
@@ -9743,6 +9970,7 @@ def kickoff_vars(
             )
         variables.update({
             "compile_skill": skill.as_posix(), "wiki_script": script, "raw_notes": str(wiki["raw_notes"]),
+            "wave": state.header["wave"] or "1",
             "report_path": report_path(agent_name("librarian", state.header["wave"] or "1")),
         })
     if not slice_id:
@@ -11947,16 +12175,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="--resolving: a start after a usage limit, not counted (implied when cut-<id> last ended limit)",
     )
     cu.add_argument("--report-from", dest="report_from", metavar="REPORT", help="--clear: a cut report file whose `resolved` goes into the Log line")
-    ag = sub.add_parser("agent", help="the agent record: start, end, or hold the watch (busy) for an agent", parents=[common])
-    ag.add_argument("action", choices=("start", "end", "busy"))
-    ag.add_argument("name", help="the agent's name: plan-<id>, integrator-w<N>, librarian-w<N>, cut-<id> or mf-<id>")
+    ag = sub.add_parser("agent", help="the agent record: start, end, hold the watch (busy), give a silent agent more time (extend), or ask before a kill (check)", parents=[common])
+    ag.add_argument("action", choices=("start", "end", "busy", "extend", "check"))
+    ag.add_argument("name", help="the agent's name: plan-<id>, integrator-w<N>, librarian-w<N>, cut-<id> or mf-<id> (extend, check: lead-<id> too)")
     ag.add_argument("--role", choices=AGENT_ROLES, help="start: the agent's role")
     ag.add_argument("--subject", help="start: the slice id (a wave number for the integrator and the librarian)")
     ag.add_argument("--cause", choices=AGENT_CAUSES, help="start: why this is a restart (limit is not counted)")
     ag.add_argument("--outcome", choices=AGENT_OUTCOMES, help="end: how the agent ended")
     ag.add_argument("--from", dest="source", default=None, help="end: the agent's own report file; its concerns go into the line")
     ag.add_argument("--attempt", type=int, default=None, help="end: the attempt it closes (the current one by default)")
-    ag.add_argument("--for", dest="minutes", default=None, help="busy: whole minutes to hold, 1 to 120")
+    ag.add_argument("--for", dest="minutes", default=None, help="busy: whole minutes to hold, 1 to 120; extend: more minutes, 60 at most count")
     w = sub.add_parser("watch", help="watchdog: one stdout line per event, for the Monitor tool", parents=[common])
     w.add_argument("--interval", type=int, default=60, help="seconds between polls")
     w.add_argument("--once", action="store_true", help="poll once and exit")
@@ -12155,8 +12383,21 @@ def _dispatch(args: argparse.Namespace, cwd: Path) -> dict[str, Any]:
         return agent_busy(cwd, args.name, args.minutes, args.slug)
     state = load_state(root, args.slug)
     if args.command == "agent":
+        if args.action == "check":  # writes no state file
+            if (args.role or args.subject or args.cause or args.outcome or args.source or args.attempt is not None
+                    or args.minutes is not None):
+                raise RoadmapError("agent check takes no option")
+            require_home(state, root)
+            return agent_check(state, args.name)
+        if args.action == "extend":  # writes no state file
+            if args.role or args.subject or args.cause or args.outcome or args.source or args.attempt is not None:
+                raise RoadmapError("agent extend takes only --for")
+            if args.minutes is None or not (args.minutes.isascii() and args.minutes.isdigit()):
+                raise RoadmapError(f"agent extend needs --for <a whole number of minutes>, not {args.minutes!r}")
+            require_home(state, root)
+            return agent_extend(state, args.name, int(args.minutes), "reply")
         if args.minutes is not None:
-            raise RoadmapError("--for goes with agent busy")
+            raise RoadmapError("--for goes with agent busy and agent extend")
         require_home(state, root)
         if args.action == "start":
             if args.outcome or args.source or args.attempt is not None:

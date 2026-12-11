@@ -44,7 +44,7 @@ Lost, or back after a crash, a closed terminal or tokens that ran out? Type `/ro
 
 **Worktrees, and a safe road to a live site.** Parallel agents in one folder trip over each other, so every slice builds in its own worktree, created for you and removed when the round is merged. When main deploys your site, intake recommends a separate trunk such as `dev`: slices merge there, and nothing reaches main until `/roadmap:done` asks you.
 
-**A watchdog on every slice lead.** Agents stall: a crash, a lost connection, a long silence. Every lead leaves a heartbeat; a quiet one is asked what it is doing, and one that stays quiet is relaunched on the same branch with its work kept.
+**A watchdog on every slice lead.** Agents stall: a crash, a lost connection, silence. Every lead leaves a heartbeat; a quiet one that answers or still works gets limited extra time; one that stays quiet is relaunched on the same branch, its work kept.
 
 **Tokens spent where they count.** Judgement work (cutting the list, planning, checking plans, resolving conflicts, grading contracts) runs on the top model tier, and building and code review one tier below; you pick both tiers at install. When a fresh session would serve you better, roadmap says so and hands you the exact lines to paste into it. Agents whose work another agent checks are told not to call an advisor tool, and the environment variable `CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1` turns the advisor off for every session on a machine.
 

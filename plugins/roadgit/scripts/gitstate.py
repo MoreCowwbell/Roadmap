@@ -1445,12 +1445,11 @@ def gather_prod_state(cwd: Path, target: str = "HEAD") -> dict[str, Any]:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Build the subcommand parser."""
     parser = argparse.ArgumentParser(
         prog="gitstate.py", description="Deterministic git state probe for the /roadgit skill."
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
-    state = subparsers.add_parser("state", help="working tree, branch, PR state and next action")
+    subparsers.add_parser("state", help="working tree, branch, PR state and next action")
     worktrees = subparsers.add_parser(
         "worktrees", help="linked worktrees, pending branches and previews"
     )

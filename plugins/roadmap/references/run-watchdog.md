@@ -19,9 +19,15 @@ any `dead`.
 
 - **`stale`** is the nudge, sent once per stage: on the first `stale` line for a slice since
   its launch or its last `heartbeat` line, `SendMessage({to: "lead-<id>", message: "Roadmap PM:
-  no commit, checklist change or file edit for <age>m. Reply with your current task and
-  whether you are blocked; commit what is green."})`. A repeated `stale` line inside the same
-  stage (one every 30 minutes) needs no second nudge.
+  no commit, checklist change or file edit for <age>m. Reply with your current task, whether
+  you are blocked, and how many more minutes you need; commit what is green."})`. A repeated `stale` line inside the same
+  stage (one every 30 minutes) needs no second nudge. The first `stale` line after an extension ended
+  is nudged like a first one.
+- **The reply to a nudge**, a lead's or another agent's. Not blocked: run
+  `STATE agent extend <name> --for <minutes>` with the minutes it asked for (30 when it names no number).
+  An extension is at most 60 minutes, and an agent gets at most two until its next sign of life; the script
+  counts them. Its age keeps counting, but the watcher says nothing about it until the extension ends.
+  `granted: false` needs no action. Blocked: no extension; a lead's block is handled by its report.
 - **`dead`** (the age passed twice `stale-after`) is the relaunch, on its first line. A `stale`
   or `dead` line that comes just after you yourself came back from a usage limit is no
   stall: pause the slice instead (§11.3). Run `STATE limit back` once, at that
@@ -33,6 +39,9 @@ any `dead`.
      - `relaunched: true`: go on with step 2.
      - `done_already: true`: the row's `started` is younger than `stale-after`, so this is a
        repeated `dead` line for a slice already relaunched. Nothing to do.
+     - `extended: true`: the lead has more time, because an extension runs or because the lead or
+       one of its helpers put something out in the last 15 minutes. Nothing changed: no `TaskStop`,
+       no message, no commit. The watcher speaks when the extension ends.
      - an error naming a process that still runs in the worktree (a build, test or tool
        command naming it): its lead may be alive inside a long command. Leave the slice as
        it is (no `TaskStop`, no message, no commit) until its next `dead` line, which asks
@@ -70,7 +79,12 @@ any `dead`.
 - `stale agent <name>` / `dead agent <name>` / `heartbeat agent <name>` → an agent that is not a lead
   (§9, the agent record). `stale` is a nudge on its first line since its attempt began or its last
   `heartbeat agent` line: `SendMessage({to: "<name>", message: "Roadmap PM: no commit, file edit or
-  hold for <age>m. Reply with your current task and whether you are blocked."})`. `dead` is the
+  hold for <age>m. Reply with your current task, whether you are blocked, and how many more minutes you need."})`;
+  its reply is handled as above. On `dead`, before anything of the table below, run `STATE agent check <name>`.
+  Only `stop` goes on to the `TaskStop`; `extended` and `alive` do nothing: no message, no commit, and the
+  watcher speaks again when it is due. The check is for a `dead agent` line the watcher printed, never for a
+  record a resume found `lost` (§11.2). An error that the name has no open record means that no recorded
+  agent runs: nothing to stop. After a `stop`, `dead` is the
   role's restart on its first line, by the table below, once: read the agent's `restarts` in `status`'s
   `agents` first; `0` is the restart, `1` or more is the cap (the second `dead`). A `stale` or `dead`
   line that comes just after you came back from a usage limit is no stall: §11.3. Run
@@ -167,7 +181,8 @@ again for another 60 minutes, still uncounted.
   (its retry minute has come, but other slices took every lead slot meanwhile): the limit is
   over, and the row now waits for a slot only;
 - a lead is found dead or lost (a `dead` line, the sweep, a resume) while `status` counts more
-  `building` slices than `concurrency` (it was lowered): pause it instead of relaunching it.
+  `building` slices than `concurrency` (it was lowered): pause it instead of relaunching it. On a `dead` line, run
+  `STATE agent check lead-<id>` first and pause only on `stop`.
 
 The probe at each monitor expiry relaunches it with `--cause slot` once a slot frees.
 

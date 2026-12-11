@@ -54,6 +54,8 @@ with the same stages, thresholds and 30-minute repeat as a lead's. Its age count
 owns, changed since its attempt began, and the hold of `agent busy` (§11.1); a new attempt's record
 starts clean.
 A paused slice (§11.3) draws no line, however old its heartbeat.
+An extended agent (§11.1) draws no line until its extension ends, except `heartbeat` at a sign of
+life; then its age alone decides, at once.
 The age counts the last commit, the checklist write, every edited or untracked file of the
 worktree, and the checklist's `busy-until` hold and its end (§11.1). While a slice stays `stale` or
 `dead`, its line is repeated once every 30 minutes, so a line lost to a compaction or a
@@ -184,7 +186,9 @@ is a stop whatever else it says (§15).
      relaunch steps (`relaunch <id> --cause stalled`, which counts it). A headless lead has
      exited and cannot read a message: relaunch it at once the same way; when the script
      answers `done_already` (the lead ran less than `stale-after`), ask again once
-     `stale-after` has passed since its `started`.
+     `stale-after` has passed since its `started`. When it answers `extended: true`, run `pr-check`
+     again once its `until` has passed, and ask again if the tree is still dirty: the watcher prints no
+     line for a slice whose PR is open.
 
 ## The CI rerun (part of section 9)
 

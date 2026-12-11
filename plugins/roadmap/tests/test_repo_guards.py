@@ -729,3 +729,122 @@ def test_frontmatter_values_are_plain_yaml_scalars() -> None:
             if ": " in value or " #" in value or value.endswith(":"):
                 bad.append(f"{rel(path)}: {key}")
     assert not bad, "unquoted frontmatter value holds ': ' or ' #' (reword it or quote it):\n" + "\n".join(bad)
+
+
+# --------------------------------------------------------------------------- the Python 3.9 floor
+
+# A call that a newer Python added a keyword to: callee name -> {keyword: what to use instead}.
+PY39_CALLS: Dict[str, Dict[str, str]] = {
+    "write_text": {"newline": 'write_bytes(text.encode("utf-8")) (newline= is 3.10+)'},
+    "read_text": {"newline": "3.13+, read_bytes().decode() instead"},
+    "TemporaryDirectory": {
+        "ignore_cleanup_errors": "tempfile.mkdtemp() then shutil.rmtree(path, ignore_errors=True) (3.10+)",
+        "delete": "3.12+, clean up by hand",
+    },
+    "zip": {"strict": "compare the lengths first (3.10+)"},
+    "dataclass": {"slots": "3.10+, drop the option", "kw_only": "3.10+, drop the option"},
+    "rmtree": {"onexc": "onerror= below 3.12; gate it on sys.version_info as RMTREE_HAS_ONEXC does"},
+}
+# Names the typing module gained after 3.9: importing one fails at load on 3.9.
+PY39_MISSING_TYPING = frozenset({
+    "TypeAlias", "ParamSpec", "ParamSpecArgs", "ParamSpecKwargs", "Concatenate", "TypeGuard",
+    "is_typeddict", "Self", "LiteralString", "Never", "assert_never", "assert_type", "reveal_type",
+    "TypeVarTuple", "Unpack", "Required", "NotRequired", "dataclass_transform", "get_overloads",
+    "clear_overloads", "override", "TypeAliasType",
+})
+# Calls from PY39_CALLS that are used on purpose: path relative to PLUGINS -> the call names that
+# are version-gated in that file.
+# - roadmap_state.py calls shutil.rmtree(onexc=) only when RMTREE_HAS_ONEXC (Python 3.12+) is
+#   true, and passes onerror= on older Pythons.
+PY39_GATED: Dict[str, Tuple[str, ...]] = {
+    "roadmap/scripts/roadmap_state.py": ("rmtree",),
+}
+
+
+def annotation_nodes(tree: ast.AST) -> Iterator[ast.expr]:
+    """Every annotation Python evaluates at load without `from __future__ import annotations`:
+    argument and return annotations, and annotated assignments outside a function body (Python
+    never evaluates a local variable's annotation)."""
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            a = node.args
+            for arg in a.posonlyargs + a.args + a.kwonlyargs + [a.vararg, a.kwarg]:
+                if arg is not None and arg.annotation is not None:
+                    yield arg.annotation
+            if node.returns is not None:
+                yield node.returns
+    todo: List[ast.AST] = [tree]
+    while todo:
+        for child in ast.iter_child_nodes(todo.pop()):
+            if isinstance(child, ast.AnnAssign):
+                yield child.annotation
+            elif not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                todo.append(child)
+
+
+def python39_hits(root: Path) -> List[str]:
+    """Every use under `root` that Python 3.9 cannot run, as `path:line: what, use instead`
+    (path relative to `root`). Reads the syntax tree only, so a comment or docstring that names
+    a call is not a hit."""
+    hits: List[str] = []
+    for path in sorted(root.rglob("*.py")):
+        if "__pycache__" in path.parts:
+            continue
+        name = path.relative_to(root).as_posix()
+        try:
+            tree = ast.parse(path.read_bytes().decode("utf-8"), feature_version=(3, 9))
+        except SyntaxError as e:
+            hits.append(f"{name}:{e.lineno or 0}: syntax Python 3.9 cannot parse (match, except*, "
+                        f"type statements, type parameters): {e.msg}")
+            continue
+        future = any(isinstance(n, ast.ImportFrom) and n.module == "__future__"
+                     and any(a.name == "annotations" for a in n.names) for n in ast.walk(tree))
+        if not future:
+            for ann in annotation_nodes(tree):
+                for n in ast.walk(ann):
+                    if isinstance(n, ast.BinOp) and isinstance(n.op, ast.BitOr):
+                        hits.append(f"{name}:{n.lineno}: X | Y annotation is evaluated at load on 3.9, "
+                                    "add 'from __future__ import annotations' or use Optional/Union")
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Call):
+                callee = n.func.attr if isinstance(n.func, ast.Attribute) else getattr(n.func, "id", "")
+                for kw in n.keywords:
+                    hint = PY39_CALLS.get(callee, {}).get(kw.arg or "")
+                    if hint:
+                        hits.append(f"{name}:{n.lineno}: {callee}({kw.arg}=), {hint}")
+            elif isinstance(n, ast.Import) and any(a.name.split(".")[0] == "tomllib" for a in n.names):
+                hits.append(f"{name}:{n.lineno}: import tomllib, tomllib is 3.11+")
+            elif isinstance(n, ast.ImportFrom) and n.level == 0 and (n.module or "").split(".")[0] == "tomllib":
+                hits.append(f"{name}:{n.lineno}: from tomllib import, tomllib is 3.11+")
+            elif isinstance(n, ast.ImportFrom) and n.module == "typing":
+                for a in n.names:
+                    if a.name in PY39_MISSING_TYPING:
+                        hits.append(f"{name}:{n.lineno}: typing.{a.name}, not in 3.9's typing "
+                                    "(drop it, or name it only inside a string annotation)")
+            elif (isinstance(n, ast.Attribute) and n.attr in PY39_MISSING_TYPING
+                  and isinstance(n.value, ast.Name) and n.value.id == "typing"):
+                hits.append(f"{name}:{n.lineno}: typing.{n.attr}, not in 3.9's typing "
+                            "(drop it, or name it only inside a string annotation)")
+    return hits
+
+
+def test_plugin_python_runs_on_python39() -> None:
+    """No file of any plugin (scripts, hooks, tests, fixtures) uses syntax or a call that Python
+    3.9 lacks, which the plugins' floor requires. It does not catch every 3.10+ change (an f-string
+    that reuses its quote parses on 3.12; `int | None` outside an annotation; a call under an alias), so the by-hand CI run on 3.9 stays the full check;
+    `test_python39_floor` in roadgit covers gitstate.py only, this one covers every file."""
+    bad: List[str] = []
+    used: Set[Tuple[str, str]] = set()
+    for hit in python39_hits(PLUGINS):
+        name, _, rest = hit.partition(":")
+        what = rest.split(": ", 1)[1]
+        call = what.split("(", 1)[0]
+        if call in PY39_GATED.get(name, ()) and what.startswith(call + "("):
+            used.add((name, call))
+            continue
+        bad.append(hit)
+    unused = [f"{name}: {call}" for name, calls in PY39_GATED.items() for call in calls
+              if (name, call) not in used]
+    assert not bad, ("Python 3.9 cannot run these (the plugins' floor; the local gate runs 3.12, so only a "
+                     "by-hand CI run would see them):\n" + "\n".join(bad))
+    assert not unused, "remove these allowances, nothing needs them: " + "; ".join(unused)

@@ -17100,3 +17100,323 @@ def test_a_report_file_with_failed_attempt_lines_above_its_block_still_parses(tm
         logs.append(json.loads(out.stdout)["log"])
     assert logs[0].endswith(" attempt=1") and logs[1] == logs[0][: -len("1")] + "2", logs  # the same line, one attempt on
     assert "x" not in logs[1].split() and "blocked" not in logs[1], logs[1]
+
+
+# ---------------------------------------------------------------- watchdog extensions
+
+def _claude_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A private Claude config folder. On Windows in the long form (`\\\\?\\`): an activity file's path holds the
+    home's whole path again, past the 260 characters of a plain one."""
+    folder = Path(("\\\\?\\" if sys.platform == "win32" else "") + str(tmp_path / "claude"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(folder))
+    return folder
+
+
+def _lead_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, rs.State, float]:
+    """`watched_slice` at 45m with a private temp folder (an extension is a file there) and a private
+    Claude config folder (an agent's activity is read there)."""
+    private_temp_here(tmp_path, monkeypatch)
+    _claude_folder(tmp_path, monkeypatch)
+    return watched_slice(tmp_path, monkeypatch, "45m")
+
+
+@needs_git
+def test_an_extension_silences_the_watcher_and_its_end_speaks_at_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home, _wt, state, t0 = _lead_world(tmp_path, monkeypatch)
+    records: dict[str, dict[str, Any]] = {}
+    assert poll_lines(home, records, t0, _sparse(0, 50, 46)) == [(46, "stale id=api age=46m")]
+    out = rs.agent_extend(state, "lead-api", 45, "reply", now=t0 + 50 * 60)
+    assert out == {"name": "lead-api", "granted": True, "minutes": 45, "until": t0 + 95 * 60, "used": 1, "reason": ""}
+    assert poll_lines(home, records, t0, _sparse(51, 94, 76, 91)) == []
+    payload = rs.gather_status(home, None, None, use_gh=False, now=t0 + 94 * 60)
+    assert _api(payload)["extended_until"] == t0 + 95 * 60 and _api(payload)["age_min"] == 94, "the age keeps counting"
+    assert next(e for e in payload["agents"] if e["name"] == "lead-api")["extended_until"] == t0 + 95 * 60
+    assert poll_lines(home, records, t0, [95]) == [(95, "dead id=api age=95m")]
+
+
+@needs_git
+def test_the_end_of_an_extension_does_not_wait_for_the_30_minute_repeat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home, _wt, state, t0 = _lead_world(tmp_path, monkeypatch)
+    records: dict[str, dict[str, Any]] = {}
+    assert poll_lines(home, records, t0, _sparse(0, 92, 46, 91))[-1] == (91, "dead id=api age=91m")
+    assert rs.agent_extend(state, "lead-api", 10, "reply", now=t0 + 92 * 60)["granted"] is True
+    assert poll_lines(home, records, t0, range(93, 104)) == [(102, "dead id=api age=102m")]
+
+
+@needs_git
+def test_an_extension_is_capped_at_60_minutes_and_two_per_silent_stretch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home, _wt, state, t0 = _lead_world(tmp_path, monkeypatch)
+    first = rs.agent_extend(state, "lead-api", 120, "reply", now=t0 + 50 * 60)
+    assert (first["granted"], first["minutes"], first["until"], first["used"]) == (True, 60, t0 + 110 * 60, 1)
+    second = rs.agent_extend(state, "lead-api", 60, "reply", now=t0 + 111 * 60)
+    assert (second["granted"], second["used"]) == (True, 2)
+    path = rs.agent_extension_path(home, "demo", "lead-api")
+    written = path.read_bytes()
+    third = rs.agent_extend(state, "lead-api", 5, "reply", now=t0 + 172 * 60)
+    assert third == {"name": "lead-api", "granted": False, "minutes": 0, "until": None, "used": 2, "reason": "no extension left"}
+    assert path.read_bytes() == written
+    # an end the file claims past the 60 minutes does not count
+    path.write_text(json.dumps({"version": 1, "name": "lead-api", "grants": [
+        {"set": t0 + 50 * 60, "until": t0 + 9999 * 60, "by": "reply"}]}), encoding="utf-8")
+    assert rs.extension_until(home, "demo", "lead-api", 60, t0 + 60 * 60) == t0 + 110 * 60
+
+
+@needs_git
+def test_a_sign_of_life_gives_both_extensions_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home, wt, state, t0 = _lead_world(tmp_path, monkeypatch)
+    records: dict[str, dict[str, Any]] = {}
+    poll_lines(home, records, t0, [46])
+    for minute in (50, 60):
+        assert rs.agent_extend(state, "lead-api", 60, "reply", now=t0 + minute * 60)["granted"] is True
+    edit_file(wt, t0 + 70 * 60)
+    assert poll_lines(home, records, t0, [70]) == [(70, "heartbeat id=api age=0m")], "a sign of life still speaks"
+    assert poll_lines(home, records, t0, [116]) == [(116, "stale id=api age=46m")]
+    out = rs.agent_extend(state, "lead-api", 30, "reply", now=t0 + 116 * 60)
+    assert out["granted"] is True and out["used"] == 1
+    assert len(rs.read_agent_grants(rs.agent_extension_path(home, "demo", "lead-api"))) == 1, "older grants are dropped"
+
+
+@needs_git
+def test_a_new_attempt_has_its_own_extensions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _claude_folder(tmp_path, monkeypatch)
+    home, _wt, state, t0 = _integrator_world(tmp_path, monkeypatch)
+    for name in ("lead-api", "integrator-w1"):
+        for minute in (50, 60):
+            assert rs.agent_extend(state, name, 60, "reply", now=t0 + minute * 60)["granted"] is True, name
+    again = datetime.fromtimestamp(t0 + 130 * 60)
+    rs.slice_row(state, "api")["started"] = _minute(again)
+    rs.agent_start(state, "integrator", "1", cause="dead", now=again)
+    for name in ("lead-api", "integrator-w1"):
+        assert rs.extension_until(home, "demo", name, 0, t0 + 130 * 60) is None, name
+        out = rs.agent_extend(state, name, 60, "reply", now=t0 + 180 * 60)
+        assert out["granted"] is True and out["used"] == 1, (name, out)
+
+
+@needs_git
+def test_no_extension_for_an_agent_that_is_not_silent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home, _wt, state, t0 = _lead_world(tmp_path, monkeypatch)
+    for minute in (10, 45):
+        out = rs.agent_extend(state, "lead-api", 30, "reply", now=t0 + minute * 60)
+        assert (out["granted"], out["reason"], out["used"], out["until"]) == (False, "not silent", 0, None)
+    assert not rs.agent_extension_path(home, "demo", "lead-api").exists()
+    for name in ("lead-ui", "lead-nope", "integrator-w1", "../x"):
+        with pytest.raises(rs.RoadmapError, match="neither a slice's lead nor an agent with an open record"):
+            rs.agent_extend(state, name, 30, "reply", now=t0 + 50 * 60)
+
+
+@needs_git
+def test_an_extended_integrator_prints_nothing_until_it_ends(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home, _wt, state, t0 = _integrator_world(tmp_path, monkeypatch)
+    records: dict[str, dict[str, Any]] = {}
+    assert _agent_lines(poll_lines(home, records, t0, [46])) == [(46, "stale agent integrator-w1 age=46m")]
+    assert rs.agent_extend(state, "integrator-w1", 50, "reply", now=t0 + 50 * 60)["granted"] is True
+    lines = _agent_lines(poll_lines(home, records, t0, _sparse(51, 101, 76, 91, 100)))
+    assert lines == [(100, "dead agent integrator-w1 age=100m")], lines
+
+
+@needs_git
+def test_an_unreadable_extension_file_reads_as_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home, _wt, state, t0 = _lead_world(tmp_path, monkeypatch)
+    path = rs.agent_extension_path(home, "demo", "lead-api")
+    grant = {"set": t0 + 50 * 60, "until": t0 + 80 * 60}
+    for text in ("{", "[]", '{"version": 2, "grants": []}', '{"version": 1, "grants": 5}', '{"version": 1, "grants": [7]}',
+                 json.dumps({"version": 9, "grants": [grant]}), json.dumps({"version": 1, "grants": [{**grant, "until": "x"}]})):
+        path.write_text(text, encoding="utf-8")
+        assert rs.extension_until(home, "demo", "lead-api", 60, t0 + 60 * 60) is None, text
+    assert poll_lines(home, {}, t0, [60]) == [(60, "stale id=api age=60m")]
+    assert rs.agent_extend(state, "lead-api", 30, "reply", now=t0 + 60 * 60)["used"] == 1
+
+
+@needs_git
+def test_agent_extend_cli_writes_no_state_and_refuses_a_bad_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    home, wt, _state, _t0 = _lead_world(tmp_path, monkeypatch)
+    set_mtime(wt / "tasks" / "roadmap" / "api.md", time.time() - 50 * 60)
+    written = _state_file(home).read_bytes()
+    for tail in (["--for", "0"], ["--for", "x"], ["--for", "-5"], [], ["--for", "5", "--role", "cut"], ["--for", "5", "--outcome", "done"]):
+        code, out = _main(home, monkeypatch, capsys, "agent", "extend", "lead-api", *tail)
+        assert code == 1 and "error" in out, (tail, out)
+    assert not rs.agent_extension_path(home, "demo", "lead-api").exists()
+    code, out = _main(home, monkeypatch, capsys, "agent", "extend", "lead-api", "--for", "30")
+    assert code == 0 and out["granted"] is True and out["minutes"] == 30, out
+    assert _state_file(home).read_bytes() == written
+    assert git(wt, "status", "--porcelain") == "?? tasks/", "nothing new in the worktree"
+
+
+# ---------------------------------------------------------------- the last check before a kill
+
+def _said(at: float, kind: str = "assistant", **extra: Any) -> dict[str, Any]:
+    """One entry of an activity file, dated as Claude Code dates it (`2026-11-27T23:58:02.380Z`)."""
+    stamp = datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S") + ".380Z"
+    return {"type": kind, "timestamp": stamp, "message": {"role": kind, "content": []}, **extra}
+
+
+def write_activity(
+    home: Path, name: str, entries: list[Any], parent: Path | None = None, run: str = "0123456789abcdef", headless: bool = False,
+) -> Path:
+    """An activity file under the fake Claude config folder: of the agent started as `name`, or with
+    `parent` (a lead's file) of a helper that lead started, which has no name of its own. A `headless`
+    session's named agent has its name in the `.meta.json` only."""
+    folder = rs.config_dir() / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(home)) / "session-1" / "subagents"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / (f"agent-a{name}-{run}.jsonl" if parent is None and not headless else f"agent-a{run}.jsonl")
+    path.write_text("".join((e if isinstance(e, str) else json.dumps(e)) + "\n" for e in entries), encoding="utf-8")
+    meta = {"name": name} if parent is None else {"description": name, "parentAgentId": parent.stem[len("agent-"):]}
+    path.with_name(f"{path.stem}.meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    return path
+
+
+def _at(t0: float, minute: int) -> float:
+    return t0 + minute * 60
+
+
+def test_the_activity_folder_is_homes_path_with_hyphens(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    folder = tmp_path / "projects" / "-srv-My-Code-demo-app-v1-2" / "s" / "subagents"
+    folder.mkdir(parents=True)
+    (folder / "agent-alead-api-0123456789abcdef.jsonl").write_text(
+        '{"type": "assistant", "timestamp": "2026-11-27T23:58:02.380Z"}\n', encoding="utf-8")
+    seen = rs.last_activity(Path("/srv/My Code/demo_app.v1-2"), "lead-api", None)
+    assert seen is not None and abs(seen - datetime(2026, 11, 27, 23, 58, 2, tzinfo=timezone.utc).timestamp()) < 1
+
+
+@needs_git
+def test_check_extends_an_agent_with_output_in_the_last_15_minutes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home, _wt, state, t0 = _lead_world(tmp_path, monkeypatch)
+    write_activity(home, "lead-api", [_said(_at(t0, 20)), _said(_at(t0, 80))])
+    assert rs.agent_check(state, "lead-api", now=_at(t0, 90))["verdict"] == "alive", "not past twice stale-after"
+    late = rs.agent_check(state, "lead-api", now=_at(t0, 96))
+    assert (late["verdict"], late["age"], late["until"]) == ("stop", 96, None), late
+    assert not rs.agent_extension_path(home, "demo", "lead-api").exists()
+    out = rs.agent_check(state, "lead-api", now=_at(t0, 94))
+    assert (out["verdict"], out["age"], out["until"]) == ("extended", 94, _at(t0, 154)), out
+    grants = rs.read_agent_grants(rs.agent_extension_path(home, "demo", "lead-api"))
+    assert [g["by"] for g in grants] == ["activity"]
+    again = rs.agent_check(state, "lead-api", now=_at(t0, 120))
+    assert (again["verdict"], again["until"]) == ("extended", _at(t0, 154)), "a running extension costs no second one"
+    assert len(rs.read_agent_grants(rs.agent_extension_path(home, "demo", "lead-api"))) == 1
+
+
+@needs_git
+def test_a_nudge_in_the_activity_file_is_no_activity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home, _wt, state, t0 = _lead_world(tmp_path, monkeypatch)
+    path = write_activity(home, "lead-api", [
+        _said(_at(t0, 20)), _said(_at(t0, 99), "user"), _said(_at(t0, 99), isApiErrorMessage=True)])
+    set_mtime(path, _at(t0, 99))
+    assert rs.agent_check(state, "lead-api", now=_at(t0, 100))["verdict"] == "stop"
+
+
+@needs_git
+def test_a_slice_whose_name_starts_like_anothers_is_not_mixed_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home, wt, state, t0 = _lead_world(tmp_path, monkeypatch)
+    other = write_activity(home, "lead-api-v2", [_said(_at(t0, 99))])
+    write_activity(home, "reviewer", [_said(_at(t0, 99))], parent=other, run="fedcba9876543210")
+    with (wt / "tasks" / "roadmap" / "api.md").open("a", encoding="utf-8") as handle:
+        handle.write(f"- helper reviewer started {_minute(datetime.fromtimestamp(t0))}\n")
+    set_mtime(wt / "tasks" / "roadmap" / "api.md", t0)
+    assert rs.last_activity(home, "lead-api-v2", None) is not None
+    assert rs.last_activity(home, "lead-api", None) is None
+    assert rs.agent_check(state, "lead-api", now=_at(t0, 100))["verdict"] == "stop"
+
+
+@needs_git
+@pytest.mark.parametrize("headless", [False, True])
+def test_an_open_helpers_activity_counts_for_its_lead(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, headless: bool) -> None:
+    home, wt, state, t0 = _lead_world(tmp_path, monkeypatch)
+    lead = write_activity(home, "lead-api", [_said(_at(t0, 5))], headless=headless)
+    write_activity(home, "the reviewer", [_said(_at(t0, 99))], parent=lead, run="fedcba9876543210")
+    checklist = wt / "tasks" / "roadmap" / "api.md"
+    minute = _minute(datetime.fromtimestamp(t0))
+    for lines, verdict in (
+        ("", "stop"),
+        (f"- helper reviewer started {minute}\n- helper reviewer ended {minute}\n", "stop"),
+        (f"- helper reviewer started {minute}\n", "extended"),
+    ):
+        checklist.write_text("model: test\n- [ ] task 1\n" + lines, encoding="utf-8")
+        set_mtime(checklist, t0)
+        assert rs.agent_check(state, "lead-api", now=_at(t0, 100))["verdict"] == verdict, lines
+
+
+@needs_git
+def test_a_headless_sessions_agent_is_found_by_the_name_beside_its_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home, _wt, state, t0 = _lead_world(tmp_path, monkeypatch)
+    write_activity(home, "lead-api-v2", [_said(_at(t0, 99))], run="fedcba9876543210", headless=True)
+    assert rs.agent_check(state, "lead-api", now=_at(t0, 100))["verdict"] == "stop"
+    write_activity(home, "lead-api", [_said(_at(t0, 99))], headless=True)
+    assert rs.agent_check(state, "lead-api", now=_at(t0, 100))["verdict"] == "extended"
+
+
+@needs_git
+def test_a_predecessors_activity_does_not_count(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home, _wt, _state, t0 = _lead_world(tmp_path, monkeypatch)
+    write_activity(home, "lead-api", [_said(_at(t0, 50))])
+    assert rs.last_activity(home, "lead-api", _at(t0, 51)) is None
+    assert rs.last_activity(home, "lead-api", _at(t0, 50)) is not None
+
+
+@needs_git
+def test_activity_that_cannot_be_read_is_no_evidence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home, _wt, state, t0 = _lead_world(tmp_path, monkeypatch)
+    now = _at(t0, 100)
+    assert rs.agent_check(state, "lead-api", now=now)["verdict"] == "stop", "no folder"
+    undated = {"type": "assistant"}
+    path = write_activity(home, "lead-api", ["{broken", "7", undated, {**undated, "timestamp": 5}, {**undated, "timestamp": "soon"}])
+    path.with_name("agent-ax.meta.json").write_text("{", encoding="utf-8")
+    assert rs.agent_check(state, "lead-api", now=now)["verdict"] == "stop"
+    # only the end of a long file is read: an entry before it is not seen, one inside it is
+    filler = json.dumps({"type": "user", "pad": "x" * 1000})
+    write_activity(home, "lead-api", [_said(_at(t0, 99)), *[filler] * 300])
+    assert rs.last_activity(home, "lead-api", None) is None
+    write_activity(home, "lead-api", [*[filler] * 300, _said(_at(t0, 99))])
+    assert rs.last_activity(home, "lead-api", None) is not None
+
+
+@needs_git
+def test_check_stops_after_two_extensions_whatever_the_activity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home, _wt, state, t0 = _lead_world(tmp_path, monkeypatch)
+    write_activity(home, "lead-api", [_said(_at(t0, m)) for m in (90, 150, 210)])
+    verdicts = {m: rs.agent_check(state, "lead-api", now=_at(t0, m))["verdict"] for m in (91, 151, 211)}
+    assert verdicts == {91: "extended", 151: "extended", 211: "stop"}
+
+
+@needs_git
+def test_stalled_relaunch_of_an_active_lead_extends_and_changes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home, wt, _state, t0 = _lead_world(tmp_path, monkeypatch)
+    # the last sign 30 seconds into a minute: the relaunch comes at 91 minutes and 1 second, 90 when rounded down
+    set_mtime(wt / "tasks" / "roadmap" / "api.md", t0 + 30)
+    write_activity(home, "lead-api", [_said(_at(t0, 85))])
+    written = _state_file(home).read_bytes()
+    out = _relaunch(home, cause="stalled", now=datetime.fromtimestamp(_at(t0, 91) + 31))
+    assert (out["relaunched"], out["done_already"], out["extended"], out["relaunches"]) == (False, False, True, 0), out
+    assert out["id"] == "api" and out["cause"] == "stalled" and out["until"] == _at(t0, 151) + 31 and out["note"]
+    assert _state_file(home).read_bytes() == written
+
+
+@needs_git
+def test_stalled_relaunch_of_a_silent_lead_goes_ahead_as_before(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home, _wt, _state, t0 = _lead_world(tmp_path, monkeypatch)
+    write_activity(home, "lead-api", [_said(_at(t0, 20))])
+    out = _relaunch(home, cause="stalled", now=datetime.fromtimestamp(_at(t0, 91)))
+    assert out["relaunched"] is True and out["relaunches"] == 1 and "extended" not in out
+
+
+@needs_git
+def test_agent_check_cli_for_an_integrator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    _claude_folder(tmp_path, monkeypatch)
+    home, _wt, state, _t0 = _integrator_world(tmp_path, monkeypatch)
+    now = time.time()
+    rs.agent_start(state, "integrator", "1", cause="dead", now=datetime.fromtimestamp(now - 100 * 60))
+    rs.save_state(state)
+    written = _state_file(home).read_bytes()
+    code, out = _main(home, monkeypatch, capsys, "agent", "check", "integrator-w1")
+    assert code == 0 and out["verdict"] == "stop" and out["age"] >= 100, out
+    write_activity(home, "integrator-w1", [_said(now - 60)])
+    code, out = _main(home, monkeypatch, capsys, "agent", "check", "integrator-w1")
+    assert code == 0 and out["verdict"] == "extended" and out["until"] > now, out
+    assert _state_file(home).read_bytes() == written
+    for tail in (["--for", "5"], ["--cause", "dead"], ["--outcome", "done"]):
+        assert _main(home, monkeypatch, capsys, "agent", "check", "integrator-w1", *tail)[0] == 1, tail
+    assert _main(home, monkeypatch, capsys, "agent", "check", "librarian-w1")[0] == 1, "no open record"

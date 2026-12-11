@@ -455,7 +455,7 @@ def kill_tree(process: subprocess.Popen[bytes]) -> None:
 
         try:
             os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-        except (OSError, ProcessLookupError):
+        except OSError:
             pass
     try:
         process.kill()
@@ -468,7 +468,7 @@ def _drain(stream, chunks: list[bytes]) -> None:
     inherited stdout can never hold the run hostage - we read what we can and move on."""
     try:
         while True:
-            block = stream.read1(65536) if hasattr(stream, "read1") else stream.read(65536)
+            block = stream.read1(65536)
             if not block:
                 return
             chunks.append(block)

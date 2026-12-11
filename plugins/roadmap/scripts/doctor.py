@@ -11,7 +11,7 @@ The plugin list is read fresh, once, every time: doctor also rewrites the plugin
 from it, so a fix the user just made shows at once.
 
 ``roadmap_state.py board selftest`` runs the board check alone. ``settings show|set`` read and
-write the five settings (settings.py).
+write the six settings (settings.py).
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import settings  # noqa: E402
 from plugin_paths import (  # noqa: E402
-    MARKETPLACE, PluginMissing, RoadmapError, claude_executable, cli_entries, config_dir, remember,
+    MARKETPLACE, SIBLINGS, PluginMissing, RoadmapError, claude_executable, cli_entries, config_dir, remember,
 )
 
 MIN_PYTHON: Tuple[int, int] = (3, 9)
@@ -43,7 +43,6 @@ MIN_PYTHON: Tuple[int, int] = (3, 9)
 MIN_CLAUDE_VERSION = "2.1.332"
 TOOL_TIMEOUT_S = 30
 OURS: Tuple[str, ...] = ("roadmap", "roadgit", "roadwiki", "contract")
-SIBLINGS: Tuple[str, ...] = ("roadgit", "roadwiki", "contract")
 # the official ids, which the install fix names; a copy from any other marketplace counts as well
 OTHER_IDS: Dict[str, str] = {"superpowers": "superpowers@claude-plugins-official", "codex": "codex@openai-codex"}
 # what the top-level `ok` needs; codex is optional and the permission mode is information only
@@ -533,7 +532,7 @@ def add_commands(sub: Any, common: argparse.ArgumentParser) -> None:
     sub.add_parser("doctor", help="is this machine ready for roadmap: every check with its fix", parents=[common])
     sub.add_parser("plugins", help="the plugins roadmap needs, installed and enabled or not (no other check)",
                    parents=[common])
-    se = sub.add_parser("settings", help="show the five settings and where each came from, or set them",
+    se = sub.add_parser("settings", help="show the six settings and where each came from, or set them",
                         parents=[common])
     se.add_argument("action", choices=("show", "set"))
     se.add_argument("pairs", nargs="*", metavar="KEY=VALUE", help="set: the values to write")

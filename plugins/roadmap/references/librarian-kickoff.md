@@ -25,6 +25,9 @@ What you do
 - Run every check in the foreground with a long timeout (a full suite can take many minutes),
   never in the background, and never end your turn while a job you started is still running:
   its result would reach no one.
+- Before a command expected to run longer than 15 minutes (a full check run), hold your watch:
+  run `$state agent busy librarian-w$wave --for <minutes> --slug $slug` (whole minutes, 1 to 120). The
+  orchestrator counts you alive until then; the command writes nothing in your worktree.
 - Never edit `$state_file`; the orchestrator owns it.
 - Never print a secret value, in a page, a commit or the report. Check a key by name only:
   `grep -c '^KEY=' .env`.

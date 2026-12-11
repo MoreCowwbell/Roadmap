@@ -2177,7 +2177,7 @@ FOREGROUND_RULE = ("Run every check in the foreground with a long timeout (a ful
                    " its result would reach no one.")
 
 
-def test_six_kickoffs_forbid_ending_a_turn_on_a_background_job_and_four_hold_the_watch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_six_kickoffs_forbid_ending_a_turn_on_a_background_job_and_five_hold_the_watch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     triage = {"concurrency": 1, "slices": [
         {"id": "api", "title": "API", "lane": "repo", "depends_on": [], "plan_after": "", "size": "M", "lead": "agent"},
         {"id": "ui", "title": "UI", "lane": "repo", "depends_on": [], "plan_after": "", "size": "M", "lead": "agent"},
@@ -2203,13 +2203,13 @@ def test_six_kickoffs_forbid_ending_a_turn_on_a_background_job_and_four_hold_the
         "cut": rs.render_kickoff("cut", state, tmp_path, "api", {}, "main", "", problem="a conflict"),
         "planner": rs.render_kickoff("planner", rs.init_state("demo", tmp_path, triage), tmp_path, "ui", {}, "main", ""),
     }
-    for kind, name in (("integrator", "integrator-w1"), ("cut", "cut-api"), ("merge-forward", "mf-api"), ("planner", "plan-ui")):
+    for kind, name in (("integrator", "integrator-w1"), ("cut", "cut-api"), ("merge-forward", "mf-api"), ("planner", "plan-ui"),
+                       ("librarian", "librarian-w1")):
         flat = " ".join(rendered[kind].split())
         busy = f"agent busy {name} --for <minutes> --slug demo` (whole minutes, 1 to 120)"
         assert busy in flat, kind
         assert flat.count("agent busy") == 1, kind
-    for kind in ("lead", "librarian"):
-        assert "agent busy" not in rendered[kind], kind
+    assert "agent busy" not in rendered["lead"], "a lead holds its watch in its checklist"
     for kind, text in rendered.items():
         flat = " ".join(text.split())
         assert "$" not in text, kind
@@ -2601,8 +2601,6 @@ def test_every_log_call_in_the_skills_passes_the_state_script_refusal() -> None:
 
 # ---------------------------------------------------------------- /roadmap:go and /roadmap:ask (step 3, task 2)
 
-GO_LINE = "Go is on for <standing_go.section>: recommended answers are taken. /roadmap:ask switches it off."
-
 
 def test_go_and_ask_are_user_invoked_and_say_what_they_do() -> None:
     go = skill_text("go")
@@ -2914,6 +2912,36 @@ def test_the_run_skill_has_the_per_role_table_of_what_a_stale_and_a_dead_agent_g
     assert "read the agent's `restarts` in `status`'s `agents` first; `0` is the restart, `1` or more is the cap" in run
     assert "`STATE agent start <name> --role <role> --subject <subject> --cause dead`" in run
     assert "`agent end --outcome no-report` and the same restart (`--cause no-report`, counted with `dead`)" in run
+
+
+def test_the_nudge_asks_for_minutes_and_the_reply_is_recorded() -> None:
+    ladder = run_watchdog_section(run_file("run-watchdog.md"), "### 11.1", "### 11.2")
+    assert ("\"Roadmap PM: no commit, checklist change or file edit for <age>m. Reply with your current task, whether you are"
+            " blocked, and how many more minutes you need; commit what is green.\"") in ladder
+    assert ("\"Roadmap PM: no commit, file edit or hold for <age>m. Reply with your current task, whether you are blocked,"
+            " and how many more minutes you need.\"") in ladder
+    assert "run `STATE agent extend <name> --for <minutes>`" in ladder and "30 when it names no number" in ladder
+    assert "Blocked: no extension" in ladder and "`granted: false` needs no action" in ladder
+    assert "The first `stale` line after an extension ended is nudged like a first one." in ladder
+    loop = " ".join(run_file("run-loop.md").split())
+    assert "An extended agent (§11.1) draws no line until its extension ends" in loop
+
+
+def test_no_kill_without_the_check() -> None:
+    ladder = run_watchdog_section(run_file("run-watchdog.md"), "### 11.1", "### 11.2")
+    answers = ladder[ladder.index("Its answers:"):ladder.index("2. `TaskStop` the lead")]
+    assert "`extended: true`" in answers and "no `TaskStop`, no message, no commit" in answers[answers.index("`extended: true`"):]
+    check = ladder.index("run `STATE agent check <name>`")
+    assert check < ladder.index("| Role | `stale` | `dead` |")
+    assert "Only `stop` goes on to the `TaskStop`; `extended` and `alive` do nothing" in ladder[check:]
+    # an agent known gone is not asked about, a slot pause is a stop too, and a slice with an open PR has no watcher line
+    resume = run_watchdog_section(run_file("run-start.md"), "### 11.2", "### 11.3")
+    assert "Run no `agent check` here: the agent is gone, not silent." in resume
+    assert "never for a record a resume found `lost` (§11.2)" in ladder
+    paused = run_watchdog_section(run_file("run-watchdog.md"), "### 11.3", "## 12.")
+    assert "On a `dead` line, run `STATE agent check lead-<id>` first and pause only on `stop`." in paused
+    assert "When it answers `extended: true`, run `pr-check` again once its `until` has passed" in flat_text(loop_part("The dirty tree (part of section 9)"))
+    assert "relaunch once its age passes twice `stale-after`, unless it is extended" in " ".join(skill_text("status").split())
 
 
 def test_the_watcher_lines_for_agents_and_the_usage_limit_and_resume_rules_are_documented() -> None:
@@ -4944,6 +4972,26 @@ LOOP_RULES_ADDED = (
              "references/run-loop.md",
              "Log it in the bookkeeping commit: `STATE log \"no checks <id>: PR #<number> had none after one wait\"`"
              " (the integration PR: `wave <N>` for `<id>`)."),
+    LoopRule("l-nudge-reply-is-recorded-as-an-extension",
+             'Not blocked: run `STATE agent extend <name> --for <minutes>`',
+             "references/run-watchdog.md",
+             'Not blocked: run `STATE agent extend <name> --for <minutes>`'),
+    LoopRule("l-first-stale-after-an-extension-is-nudged-again",
+             'The first `stale` line after an extension ended is nudged like a first one.',
+             "references/run-watchdog.md",
+             'The first `stale` line after an extension ended is nudged like a first one.'),
+    LoopRule("l-extended-relaunch-answer-changes-nothing",
+             '`extended: true`: the lead has more time',
+             "references/run-watchdog.md",
+             '`extended: true`: the lead has more time'),
+    LoopRule("l-agent-check-before-a-dead-agents-taskstop",
+             'Only `stop` goes on to the `TaskStop`; `extended` and `alive` do nothing',
+             "references/run-watchdog.md",
+             'Only `stop` goes on to the `TaskStop`; `extended` and `alive` do nothing'),
+    LoopRule("l-watch-extended-agent-draws-no-line",
+             'An extended agent (§11.1) draws no line until its extension ends',
+             "references/run-loop.md",
+             'An extended agent (§11.1) draws no line until its extension ends'),
 )
 
 

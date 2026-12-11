@@ -320,7 +320,7 @@ be waiting for its watcher's first poll. Per row and its `flags`:
   session runs it; `status` shows its `restarts`): its agent died with the previous session, or its
   completion was never seen. Treat it as a `dead` line of §11.1 with that role's steps, restart included
   (`agent start ... --cause dead`, counted, so an agent that dies at launch cannot loop; the second is
-  the role's cap). A planner's open record: `plan-check <id>` first; `ok: true` adopts the files as step 5
+  the role's cap). Run no `agent check` here: the agent is gone, not silent. A planner's open record: `plan-check <id>` first; `ok: true` adopts the files as step 5
   of `planning.md` does, and the record is closed with `agent end plan-<id> --outcome done`.
 
 Then arm the watchdog (§9: `--gh`, and `--forget <id>,<id>` naming every slice relaunched above) and
