@@ -38,7 +38,7 @@ every later call runs as `cd "<home>" && ...`, with `<home>` from `locate`.
 checked before any is ticked; refuses outside home; an unknown gate id is named in the error
 and nothing is ticked). Then on the trunk `<trunk>` from home (`<home>`), per
 `references/git-rules.md`:
-`cd "<home>" && git add docs/roadmap && git commit -m "Update roadmap <slug>" && git push origin <trunk>:<trunk>`.
+`cd "<home>" && git add docs/roadmap && git commit -m "Update roadmap <slug>" && python3 "${CLAUDE_PLUGIN_ROOT}/scripts/roadmap_state.py" --data "${CLAUDE_PLUGIN_DATA}" trunk push`.
 
 ## 2. Read
 
@@ -59,7 +59,7 @@ Plain `status` writes nothing, anywhere. When `home_ok` is true and `git status 
 is empty, run it once more as `status --write-map`; if the JSON says `map_written: true`,
 commit the bookkeeping on the trunk `<trunk>` from home (`<home>`) per
 `references/git-rules.md`:
-`cd "<home>" && git add docs/roadmap && git commit -m "Update roadmap <slug>" && git push origin <trunk>:<trunk>`.
+`cd "<home>" && git add docs/roadmap && git commit -m "Update roadmap <slug>" && python3 "${CLAUDE_PLUGIN_ROOT}/scripts/roadmap_state.py" --data "${CLAUDE_PLUGIN_DATA}" trunk push`.
 During a run a `building` slice's age changes every minute, so this commit is expected then.
 A dirty tree or a foreign checkout: report only.
 

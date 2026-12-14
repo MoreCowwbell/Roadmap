@@ -29,7 +29,7 @@ Every subcommand prints JSON; `{"error": ...}` means stop and show it. Name home
 with their path and branch in every line you print: `home (<home>)`, `the trunk <trunk>`.
 The bookkeeping commit is, on the trunk `<trunk>` from home (`<home>`), per
 `references/git-rules.md`:
-`cd "<home>" && git add docs/roadmap && git commit -m "Update roadmap <slug>" && git push origin <trunk>:<trunk>`.
+`cd "<home>" && git add docs/roadmap && git commit -m "Update roadmap <slug>" && python3 "${CLAUDE_PLUGIN_ROOT}/scripts/roadmap_state.py" --data "${CLAUDE_PLUGIN_DATA}" trunk push`.
 
 A command you can run is run when it is safe and proposed with `yes` when it carries a
 warning; it is printed for the user to type only when it needs the user's hands (a login, a
@@ -103,14 +103,14 @@ The same steps as run §14, in the same order:
    (a reply that holds the block itself: save it with the Write tool to
    `<runfiles>/report-librarian-w<N>.md`); run `roadmap_state.py report <reply> --kind librarian`. `status: done`:
    `roadmap_state.py agent end librarian-w<N> --outcome done --from <reply>`,
-   `cd "<home>" && git push origin <trunk>:<trunk>`, `log "compiled <notes> notes"`, one
+   `roadmap_state.py trunk push`, `log "compiled <notes> notes"`, one
    `log --from "<scratchpad>/compile-note.txt"` per collision it lists, the file holding
    `compile note: <text>`, one
    `log --from "<scratchpad>/skipped.txt"` per entry of its `skipped` list, the file written with the Write tool to hold
    `raw note skipped: <note> (<reason>)` (never a quoted argument: rule 9 of `rules.md`), and the
    bookkeeping commit. Name each skipped note in the release stop as
    `Raw notes skipped: <note> (<reason>)`.
-   `status: blocked`: push the `Compile` commits it made, if any,
+   `status: blocked`: push the `Compile` commits it made, if any (`roadmap_state.py trunk push`),
    `roadmap_state.py agent end librarian-w<N> --outcome blocked --from <reply>` (the script writes its
    collisions into the Log line), make the bookkeeping commit, and continue. A reply the script refuses,
    or none: `agent end librarian-w<N> --outcome no-report`, and one more `agent start` with
@@ -310,11 +310,13 @@ first step not yet done. Steps 1 to 6 run from home (`cd "<home>" && ...`).
    (`<home>`): `roadmap_state.py you delete`. Absent: skip.
 5. **Closing commit,** on the trunk `<trunk>` from home (`<home>`), per
    `references/git-rules.md`. When `git status --porcelain docs/roadmap` prints a line:
-   `cd "<home>" && git add -A docs/roadmap && git commit -m "Close roadmap <slug>" && git push origin <trunk>:<trunk>`
+   `cd "<home>" && git add -A docs/roadmap && git commit -m "Close roadmap <slug>" && python3 "${CLAUDE_PLUGIN_ROOT}/scripts/roadmap_state.py" --data "${CLAUDE_PLUGIN_DATA}" trunk push`
    When it prints nothing but `git rev-list --count origin/<trunk>..<trunk>` is above 0 (a
-   commit that was never pushed): `cd "<home>" && git push origin <trunk>:<trunk>`. Both clean:
-   skip. A failed commit or push stops here with the git output; `/roadmap:done` typed again
-   resumes at this step, because `locate` reports `close_incomplete`. With a release PR open,
+   commit that was never pushed): `cd "<home>" && python3 "${CLAUDE_PLUGIN_ROOT}/scripts/roadmap_state.py" --data "${CLAUDE_PLUGIN_DATA}" trunk push`. Both clean:
+   skip. A failed commit stops here with the git output, a failed `trunk push` with its error;
+   `/roadmap:done` typed again resumes at this step, because `locate` reports `close_incomplete`.
+   An error that starts `roadmap <slug> was taken over` is a stop: say the message, start
+   nothing more. With a release PR open,
    the push makes this commit its head: step 6 merges it, so main holds the closed state
    file. When the trunk `<trunk>` is main, this commit is on main already. A release made by
    hand (§3 step 1): this commit reaches main at the next release.

@@ -10,7 +10,7 @@ run; inside a quoted Monitor command, escape its double quotes (`\"`) as the res
 command does. Every subcommand prints JSON; `{"error": ...}` means stop and show it. The
 bookkeeping commit is, from home on the trunk, with the trailers `git-rules.md`
 names:
-`git add docs/roadmap && git commit -m "Update roadmap <slug>" && git push origin <trunk>:<trunk>`.
+`git add docs/roadmap && git commit -m "Update roadmap <slug>" && STATE trunk push`.
 `<runfiles>` is the roadmap's hand-off folder, the `dir` that `STATE runfiles` prints (run it once
 per session): kickoffs and reports go there, and the orchestrator never reads a kickoff file.
 
@@ -133,7 +133,7 @@ per session): kickoffs and reports go there, and the orchestrator never reads a 
       `STATE set slice <id> plan=<plan> size=<size> lead=<lead> lead-id= blocked=`
       with `plan`, `size` and `lead` from the `plan-check` payload. The empty `lead-id` ends the
       planner's lease; run sets the lead's own at dispatch. Then, from home on the trunk:
-      `git add <spec> <plan> docs/roadmap && git commit -m "Update roadmap <slug>" && git push origin <trunk>:<trunk>`,
+      `git add <spec> <plan> docs/roadmap && git commit -m "Update roadmap <slug>" && STATE trunk push`,
       with `<spec>` and `<plan>` from the same payload. After the commit, when `STATE screens`
       gives the slice an `early_plan` whose `verdict` is null, re-check it as step 3 does at the
       boundary (a `recheck` refusal saying the slice's wave has not come, or that a waited-on

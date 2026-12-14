@@ -24,7 +24,11 @@ for _name in SIBLINGS:
 
 sys.path.insert(0, str(SCRIPTS))
 
+from roadmap_state import INSTALLATION_FILE  # noqa: E402
 from settings import DEFAULTS  # noqa: E402
+
+# every test's installation id, fixed: a random one rendered into `owner:` can meet a literal a test asserts absent
+TEST_INSTALLATION_ID = "3141592653d5897932e8462643f83279"
 
 
 @pytest.fixture(autouse=True)
@@ -37,9 +41,11 @@ def _private_registry(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pyt
 
 @pytest.fixture(autouse=True)
 def _private_data(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Every test gets its own data folder and the default settings; nothing is read from the
-    machine's Claude config, and a data folder or option inherited from a session is dropped."""
+    """Every test gets its own data folder, seeded with `TEST_INSTALLATION_ID`, and the default settings; nothing
+    is read from the machine's Claude config, and a data folder or option inherited from a session is dropped."""
     data = tmp_path_factory.mktemp("data")
+    with open(data / INSTALLATION_FILE, "w", encoding="utf-8", newline="\n") as handle:  # as installation_id() writes it
+        handle.write(json.dumps({"version": 1, "id": TEST_INSTALLATION_ID}) + "\n")
     monkeypatch.setenv("ROADMAP_DATA_DIR", str(data))
     store = tmp_path_factory.mktemp("settings") / "settings.json"
     store.write_text(json.dumps(DEFAULTS), encoding="utf-8")

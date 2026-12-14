@@ -92,7 +92,14 @@ In this order, every command from home (`cd "<home>" &&`):
    `python` with `python3` found (or the reverse), record the one found and say
    `setup-checks: <word> is not installed here; recorded <other> instead.`
    Intake already set `preview-url` when there is one.
-2. `roadmap_state.py rules install` (replaces or appends the "Roadmap sessions" section of
+2. First bring home's trunk up to origin, so the rules section is written over a teammate's
+   setup commit and not beside it:
+   `cd "<home>" && git fetch origin && git merge --ff-only origin/<trunk>`.
+   When the merge refuses because the trunk `<trunk>` holds commits origin lacks, run
+   `cd "<home>" && python3 "${CLAUDE_PLUGIN_ROOT}/scripts/roadmap_state.py" --data "${CLAUDE_PLUGIN_DATA}" trunk push`
+   (it replays them onto origin), then go on. A refusal because a local change is in the way:
+   show git's line and go on (step 9's push replays this roadmap's commits onto origin). Then
+   `roadmap_state.py rules install` (replaces or appends the "Roadmap sessions" section of
    the `CLAUDE.md` in home (`<home>/CLAUDE.md`); `rules check` first and say if the live
    section had drifted — the permanent lines are rewritten, the user's other sections are
    untouched).
@@ -127,7 +134,7 @@ In this order, every command from home (`cd "<home>" &&`):
    block. A `held: marker problem` result: show its `pointer_block` and say where it goes. A
    JSON error: show it, and continue without a wiki.
 9. Commit on the trunk `<trunk>` from home (`<home>`), per `references/git-rules.md`:
-   `git add CLAUDE.md docs/roadmap TODOS.md <env-template> [docs/wiki] && git commit -m "Update roadmap <slug>" && git push origin <trunk>:<trunk>`
+   `git add CLAUDE.md docs/roadmap TODOS.md <env-template> [docs/wiki] && git commit -m "Update roadmap <slug>" && python3 "${CLAUDE_PLUGIN_ROOT}/scripts/roadmap_state.py" --data "${CLAUDE_PLUGIN_DATA}" trunk push`
    (`docs/wiki` only when step 8 installed it; leave out a path the repo does not have).
    `docs/roadmap` carries the state file and `docs/roadmap/<slug>.you.md`.
 

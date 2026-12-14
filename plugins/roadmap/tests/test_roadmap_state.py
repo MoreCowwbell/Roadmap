@@ -46,6 +46,15 @@ def make_state(tmp_path: Path, slug: str = "demo") -> rs.State:
     return state
 
 
+def make_old_state(tmp_path: Path, slug: str = "demo") -> rs.State:
+    """`make_state` for a roadmap from before the update: no `owner` key, so every save writes no `owner:` line."""
+    state = rs.init_state(slug, tmp_path, TRIAGE)
+    state.header["owner"] = ""
+    state.path = tmp_path / rs.STATE_DIR / f"{slug}.md"
+    rs.save_state(state)
+    return state
+
+
 def run_cli(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, str(SCRIPT), *args], cwd=cwd, capture_output=True, encoding="utf-8"
@@ -7462,6 +7471,7 @@ def test_registry_path_defaults_to_the_data_dir(tmp_path: Path, monkeypatch: pyt
 LOCATE_KEYS = {
     "slug", "status", "home", "home_ok", "state_file", "board_url", "next_command", "close_incomplete",
     "release_pending", "release_pending_commits", "registry_elsewhere", "home_created", "main_checkout",
+    "teammates",
 }
 
 
@@ -9258,7 +9268,8 @@ def test_preflight_trunk_ahead_and_diverged(tmp_path: Path, monkeypatch: pytest.
     rs.save_state(state)
     _commit_state(home, push=False)
     fix = _rows(_preflight(home))["trunk_synced"]["fix"]
-    assert fix == {"kind": "auto", "commands": ["git push origin dev:dev"], "cwd": home.as_posix(),
+    trunk_push = rs._cmd(Path(sys.executable).as_posix(), rs.SCRIPT_PATH.as_posix(), "trunk", "push")
+    assert fix == {"kind": "auto", "commands": [trunk_push], "cwd": home.as_posix(),
                    "note": "1 unpushed commits, each roadmap bookkeeping: push them"}
     _write(home, "docs/wiki/entities/orders.md", "TLDR: x\n")
     git(home, "add", "docs/wiki")
@@ -11575,8 +11586,9 @@ def test_state_file_keys_and_columns_are_those_of_the_released_format() -> None:
         "implementers-per-lead", "stale-after", "wave", "env-template",
         "setup-install", "setup-env-source", "setup-port-base", "setup-checks",
         "preview-url", "board-url", "board-pid", "baseline-failures", "codex", "integration-worktree",
-        "approved-repos", "tune-round", "home-created",
+        "approved-repos", "tune-round", "home-created", "owner",
     )
+    assert rs.OPTIONAL_HEADER_KEYS == ("owner",)
     assert rs.SLICE_COLUMNS == (
         "id", "title", "lane", "depends-on", "plan-after", "wave", "size", "contract", "codex",
         "description", "model", "tunes", "lead",
@@ -11626,7 +11638,7 @@ def test_the_released_script_reads_a_state_file_this_branch_wrote(tmp_path: Path
     monkeypatch.setenv("ROADMAP_NO_GH", "1")
     monkeypatch.setenv("ROADMAP_NO_FETCH", "1")
     home = make_repo(tmp_path)
-    state = make_state(home)
+    state = make_old_state(home)  # a roadmap from before the update: no owner line
     for row_id in ("r-stalled", "r-limit", "r-session-end", "r-slot"):
         state.slices.append(rs._blank_slice(
             id=row_id, title=f"Row {row_id}", worktree=(tmp_path / "worktrees" / f"home-{row_id}").as_posix(),
@@ -12198,7 +12210,7 @@ def test_the_released_script_reads_a_state_file_with_cut_texts(tmp_path: Path, m
     monkeypatch.setenv("ROADMAP_NO_GH", "1")
     monkeypatch.setenv("ROADMAP_NO_FETCH", "1")
     home = make_repo(tmp_path)
-    state = make_state(home)
+    state = make_old_state(home)  # a roadmap from before the update: no owner line
     for row_id in ("r-resolving", "r-question", "r-moved"):
         state.slices.append(rs._blank_slice(
             id=row_id, title=f"Row {row_id}", worktree=(tmp_path / "worktrees" / f"home-{row_id}").as_posix(),
@@ -12959,7 +12971,7 @@ def test_the_released_script_and_board_read_a_file_with_all_three_lines_and_this
     monkeypatch.setenv("ROADMAP_NO_GH", "1")
     monkeypatch.setenv("ROADMAP_NO_FETCH", "1")
     home = make_repo(tmp_path)
-    make_state(home)
+    make_old_state(home)  # a roadmap from before the update: no owner line
     scripts = released / "plugins" / "roadmap" / "scripts"
     env = {**os.environ, "ROADMAP_PLUGIN_ROADGIT": str(released / "plugins" / "roadgit")}
 
@@ -17420,3 +17432,2084 @@ def test_agent_check_cli_for_an_integrator(
     for tail in (["--for", "5"], ["--cause", "dead"], ["--outcome", "done"]):
         assert _main(home, monkeypatch, capsys, "agent", "check", "integrator-w1", *tail)[0] == 1, tail
     assert _main(home, monkeypatch, capsys, "agent", "check", "librarian-w1")[0] == 1, "no open record"
+
+
+# --------------------------------------------------------------------------
+# the installation id and a roadmap's owner
+# --------------------------------------------------------------------------
+
+SOLO_BEFORE = Path(__file__).resolve().parent / "fixtures" / "solo_before"
+
+
+def _without_owner(text: str) -> str:
+    """A state file as a version before the `owner` key wrote it."""
+    return "".join(line for line in text.splitlines(keepends=True) if not line.startswith("owner: "))
+
+
+def _write_state_text(state: rs.State, text: str) -> Path:
+    """Write a state file by hand, never through save_state: a teammate's file or an older one."""
+    assert state.path is not None
+    state.path.parent.mkdir(parents=True, exist_ok=True)
+    state.path.write_bytes(text.encode("utf-8"))
+    return state.path
+
+
+def _teammates_file(tmp_path: Path, home: Path | None = None) -> rs.State:
+    """A state file at `tmp_path` whose owner is another installation, Ben."""
+    state = rs.init_state("demo", home or tmp_path, TRIAGE)
+    state.header["owner"] = "other-id Ben"
+    state.path = tmp_path / rs.STATE_DIR / "demo.md"
+    _write_state_text(state, rs.render_state(state))
+    return state
+
+
+def test_installation_id_is_made_once_and_kept(_private_data: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(rs.INSTALLATION_ENV, raising=False)
+    (_private_data / rs.INSTALLATION_FILE).unlink()  # a fresh data folder: not the fixture's seeded id
+    first = rs.installation_id()
+    assert re.fullmatch(r"[0-9a-f]{32}", first)
+    assert rs.installation_id() == first
+    stored = _private_data / rs.INSTALLATION_FILE
+    assert json.loads(stored.read_text(encoding="utf-8")) == {"version": 1, "id": first}
+    stored.write_text("{not json", encoding="utf-8")  # unreadable: a new id is made and kept
+    second = rs.installation_id()
+    assert re.fullmatch(r"[0-9a-f]{32}", second) and second != first
+    assert rs.installation_id() == second
+    assert json.loads(stored.read_text(encoding="utf-8")) == {"version": 1, "id": second}
+
+
+def test_installation_env_overrides_the_file_and_is_checked(
+    _private_data: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (_private_data / rs.INSTALLATION_FILE).unlink()  # a fresh data folder: not the fixture's seeded id
+    monkeypatch.setenv(rs.INSTALLATION_ENV, "ana-pc")
+    assert rs.installation_id() == "ana-pc"
+    for bad in ("A B", "x", "-abc", "Ana-pc", "a" * 65, "ana-pc\n"):
+        monkeypatch.setenv(rs.INSTALLATION_ENV, bad)
+        with pytest.raises(rs.RoadmapError, match=rs.INSTALLATION_ENV):
+            rs.installation_id()
+    assert not (_private_data / rs.INSTALLATION_FILE).exists()
+
+
+@needs_git
+def test_init_writes_the_owner_and_the_file_round_trips(tmp_path: Path) -> None:
+    home = make_repo(tmp_path)
+    git(home, "config", "user.name", "Ana Li")
+    state = rs.init_state("alpha", home, TRIAGE, root=home)
+    assert state.header["owner"] == f"{rs.installation_id()} Ana Li"
+    assert rs.owner_of(state) == (rs.installation_id(), "Ana Li")
+    text = rs.render_state(state)
+    assert f"home-created: no\nowner: {rs.installation_id()} Ana Li\n\n## Slices" in text
+    assert rs.parse_state(text) == state
+
+
+@needs_git
+def test_owner_label_falls_back_to_the_id_when_no_user_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    empty = tmp_path / "empty.gitconfig"
+    empty.write_text("", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    home = make_repo(tmp_path)
+    git(home, "config", "--unset", "user.name")
+    assert rs.owner_label(home) == rs.installation_id()[:8]
+    state = rs.init_state("alpha", home, TRIAGE, root=home)
+    assert state.header["owner"] == f"{rs.installation_id()} {rs.installation_id()[:8]}"
+    git(home, "config", "user.name", "Zoé  Ana Li")
+    assert rs.owner_label(home) == "Zoé  Ana Li"
+    state = rs.init_state("alpha", home, TRIAGE, root=home)
+    state.path = home / rs.STATE_DIR / "alpha.md"
+    rs.save_state(state)
+    again = rs.load_state(home, "alpha")
+    assert again.header["owner"] == f"{rs.installation_id()} Zoé  Ana Li"
+    assert rs.owner_of(again) == (rs.installation_id(), "Zoé  Ana Li")
+
+
+def test_a_file_without_owner_parses_and_renders_without_it(tmp_path: Path) -> None:
+    text = _without_owner(rs.render_state(rs.init_state("alpha", tmp_path, TRIAGE)))
+    assert "owner:" not in text.split("## Slices")[0]
+    state = rs.parse_state(text)
+    assert state.header["owner"] == "" and rs.owner_of(state) == ("", "")
+    assert rs.render_state(state) == text
+
+
+@needs_git
+def test_a_file_without_owner_is_mine_on_its_clone_and_a_save_adds_no_owner_line(tmp_path: Path) -> None:
+    home = make_repo(tmp_path)
+    state = rs.init_state("alpha", home, TRIAGE, root=home)
+    state.path = home / rs.STATE_DIR / "alpha.md"
+    _write_state_text(state, _without_owner(rs.render_state(state)))
+    rs.marker_write(state, home)
+    loaded = rs.load_state(home, "alpha")
+    assert loaded.header["owner"] == ""
+    assert rs.is_mine(loaded, home) and rs.is_mine(loaded)
+    # a second clone on this machine, whose marker does not name it: not its roadmap
+    other = tmp_path / "other"
+    subprocess.run(["git", "clone", "-q", str(tmp_path / "origin.git"), str(other)], check=True, capture_output=True)
+    assert not rs.is_mine(loaded, other)
+    loaded.header["wave"] = "3"
+    rs.save_state(loaded)  # mine: the save succeeds, and the file stays one from before the key
+    again = rs.load_state(home, "alpha")
+    assert again.header["wave"] == "3" and again.header["owner"] == ""
+    assert "owner:" not in loaded.path.read_text(encoding="utf-8")
+    proc = run_cli(home, "set", "header", "wave=2")  # the command line's save, the same
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    again = rs.load_state(home, "alpha")
+    assert again.header["wave"] == "2" and again.header["owner"] == ""
+    assert "owner:" not in loaded.path.read_text(encoding="utf-8")
+
+
+@needs_git
+def test_a_file_without_owner_whose_home_is_missing_is_not_mine(tmp_path: Path) -> None:
+    home = make_repo(tmp_path)
+    state = rs.init_state("alpha", tmp_path / "gone", TRIAGE, root=home)
+    state.path = home / rs.STATE_DIR / "alpha.md"
+    _write_state_text(state, _without_owner(rs.render_state(state)))
+    rs.marker_write(state, home)
+    with pytest.raises(rs.NotOwnerError, match="roadmap alpha belongs to"):
+        rs.load_state(home, "alpha")
+    loaded = rs.parse_state(state.path.read_text(encoding="utf-8"))
+    loaded.path = state.path
+    assert not rs.is_mine(loaded, home)
+    written = loaded.path.read_bytes()
+    with pytest.raises(rs.RoadmapError, match="roadmap alpha belongs to"):
+        rs.save_state(loaded)
+    assert loaded.path.read_bytes() == written
+
+
+@needs_git
+def test_a_new_id_does_not_adopt_a_roadmap_whose_home_is_here(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(rs.INSTALLATION_ENV, "id-one")
+    home = make_repo(tmp_path)
+    state = rs.init_state("alpha", home, TRIAGE, root=home)
+    state.path = home / rs.STATE_DIR / "alpha.md"
+    rs.save_state(state)
+    rs.marker_write(state, home)
+    assert rs.is_mine(rs.load_state(home, "alpha"), home)
+    monkeypatch.setenv(rs.INSTALLATION_ENV, "id-two")
+    with pytest.raises(rs.NotOwnerError, match="roadmap alpha belongs to t: "):
+        rs.load_state(home, "alpha")
+    loaded = rs.parse_state(state.path.read_text(encoding="utf-8"))
+    loaded.path = state.path
+    assert Path(loaded.header["home"]).is_dir() and rs.marker_read(home)["slug"] == "alpha"
+    assert not rs.is_mine(loaded, home) and not rs.is_mine(loaded)
+    written = state.path.read_bytes()
+    with pytest.raises(rs.RoadmapError, match="roadmap alpha belongs to t: "):
+        rs.save_state(loaded)
+    assert state.path.read_bytes() == written
+
+
+def test_save_refuses_a_teammates_roadmap_and_writes_nothing(tmp_path: Path) -> None:
+    state = _teammates_file(tmp_path)
+    assert state.path is not None
+    written = state.path.read_bytes()
+    loaded = rs.parse_state(state.path.read_text(encoding="utf-8"))
+    loaded.path = state.path
+    loaded.header["wave"] = "2"
+    assert not rs.is_mine(loaded)
+    expected = rs.NOT_OWNER.format(slug="demo", label="Ben")
+    assert expected == "roadmap demo belongs to Ben: this installation does not run or change it"
+    with pytest.raises(rs.RoadmapError, match=re.escape(expected)):
+        rs.save_state(loaded)
+    assert state.path.read_bytes() == written
+
+
+def test_require_home_names_the_owner_before_the_home(tmp_path: Path) -> None:
+    state = _teammates_file(tmp_path, home=tmp_path / "elsewhere")
+    with pytest.raises(rs.RoadmapError, match="roadmap demo belongs to Ben"):
+        rs.require_home(state, tmp_path)
+    state.header["owner"] = f"{rs.installation_id()} Ana"  # mine: the home message, as before
+    with pytest.raises(rs.RoadmapError, match="not home: run this from"):
+        rs.require_home(state, tmp_path)
+
+
+@needs_git
+def test_cli_set_on_a_teammates_roadmap_exits_1(tmp_path: Path) -> None:
+    home = make_repo(tmp_path)
+    state = _teammates_file(home)
+    assert state.path is not None
+    written = state.path.read_bytes()
+    proc = run_cli(home, "set", "header", "wave=2", "--slug", "demo")
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "roadmap demo belongs to Ben" in proc.stdout
+    proc = run_cli(home, "set", "header", "wave=2")  # without the slug: no roadmap of this installation's
+    assert proc.returncode == 1 and json.loads(proc.stdout) == {"error": rs.NO_ROADMAP}
+    assert state.path.read_bytes() == written
+
+
+def test_solo_state_file_equals_the_before_fixture_but_for_the_owner_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Clock(datetime):  # the fixture's Log line was stamped at this minute
+        @classmethod
+        def now(cls, tz: Any = None) -> "_Clock":
+            return cls(2026, 12, 12, 15, 35)
+
+    monkeypatch.setattr(rs, "datetime", _Clock)
+    state = rs.init_state("alpha", tmp_path, TRIAGE)
+    lines = rs.render_state(state).split("\n")
+    assert len([line for line in lines if line.startswith("owner: ")]) == 1
+    text = "\n".join(line for line in lines if not line.startswith("owner: "))
+    text = text.replace(state.header["home"], "$HOME")
+    assert text == (SOLO_BEFORE / "state_alpha.md").read_text(encoding="utf-8")
+    keys = (SOLO_BEFORE / "header_keys.txt").read_text(encoding="utf-8").splitlines()
+    assert rs.HEADER_KEYS == (*keys, "owner")
+
+
+# --------------------------------------------------------------------------
+# teammates' roadmaps: two clones of one remote, two installations
+# --------------------------------------------------------------------------
+
+
+def make_team(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """A bare remote on `main` that refuses a push that is not a fast-forward, and clones `a` (Ana)
+    and `b` (Ben), both on `main` with line ends kept as written, after one pushed commit."""
+    origin = tmp_path / "origin.git"
+    # --shared also turns on git's refusal of a push that is not a fast-forward
+    subprocess.run(["git", "init", "-q", "--bare", "--shared", "-b", "main", str(origin)], check=True)
+    assert "denynonfastforwards = true" in (origin / "config").read_text(encoding="utf-8").lower()
+    clones: list[Path] = []
+    for name, user in (("a", "Ana"), ("b", "Ben")):
+        clone = tmp_path / name
+        subprocess.run(
+            ["git", "clone", "-q", "-c", "core.autocrlf=false", str(origin), str(clone)], check=True, capture_output=True,
+        )
+        git(clone, "config", "user.name", user)
+        git(clone, "config", "user.email", f"{user.lower()}@example.invalid")
+        if not clones:
+            git(clone, "checkout", "-q", "-B", "main")
+            (clone / "README.md").write_text("hi\n", encoding="utf-8")
+            git(clone, "add", "README.md")
+            git(clone, "commit", "-q", "-m", "init")
+            git(clone, "push", "-q", "-u", "origin", "main")
+        clones.append(clone)
+    assert git(clones[1], "branch", "--show-current") == "main"
+    return origin, clones[0], clones[1]
+
+
+def as_installation(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    """Run what follows as installation `name`: its id, and a registry and a data folder of its own."""
+    base = os.environ.get("ROADMAP_TEST_TEAM_BASE") or str(Path(os.environ["ROADMAP_REGISTRY"]).parent)
+    monkeypatch.setenv("ROADMAP_TEST_TEAM_BASE", base)
+    monkeypatch.setenv(rs.INSTALLATION_ENV, name)
+    monkeypatch.setenv("ROADMAP_REGISTRY", str(Path(base) / name / "roadmaps.json"))
+    monkeypatch.setenv("ROADMAP_DATA_DIR", str(Path(base) / name / "data"))
+
+
+def _team_roadmap(clone: Path, slug: str = "alpha", status: str = "setup", branch: str = "main") -> rs.State:
+    """Open a roadmap in `clone` as the installation now set, commit it and push it to `origin/<branch>`."""
+    state = rs.init_state(slug, clone, TRIAGE, root=clone)
+    state.header["status"] = status
+    state.path = clone / rs.STATE_DIR / f"{slug}.md"
+    rs.save_state(state)
+    rs.marker_write(state, clone)
+    _push_state(clone, slug, branch)
+    return state
+
+
+def _push_state(clone: Path, slug: str, branch: str = "main") -> None:
+    git(clone, "add", rs.STATE_DIR)
+    git(clone, "commit", "-q", "-m", f"Update roadmap {slug}")
+    git(clone, "push", "-q", "origin", f"HEAD:{branch}")
+
+
+def _teammate_file_text() -> str:
+    state = rs.init_state("alpha", Path.cwd(), TRIAGE)
+    state.header["owner"] = "ana-pc Ana Li"
+    return rs.render_state(state)
+
+
+def test_sketch_reads_a_file_this_version_cannot_parse() -> None:
+    text = _teammate_file_text().replace("status: setup\n", "status: setup\nfuture: x\n")
+    text = text.replace("## Log\n", "## Someday\n\nnot a section this version knows\n\n## Log\n")
+    text = "﻿" + text.replace("\n", "\r\n")
+    with pytest.raises(rs.RoadmapError):
+        rs.parse_state(text)
+    sketch = rs.sketch_roadmap(text, "alpha")
+    assert sketch["unreadable"] is False
+    assert (sketch["slug"], sketch["status"], sketch["open"]) == ("alpha", "setup", True)
+    assert (sketch["owner_id"], sketch["owner_label"]) == ("ana-pc", "Ana Li")
+    assert sketch["home"] == Path.cwd().resolve().as_posix()
+    assert [row["id"] for row in sketch["slices"]] == ["api", "ui", "docs"]
+    assert sketch["slices"][0] == {"id": "api", "title": "Public API", "description": "", "branch": "", "pr": "", "plan": ""}
+
+
+def test_sketch_flags_a_broken_table_and_never_raises() -> None:
+    text = _teammate_file_text()
+    cut = text[: text.index("| ui | Dashboard UI |") + len("| ui | Dash")]  # inside a row
+    cut_after_a_row = text[: text.index("| ui | Dashboard UI |")]  # between two rows: no Gates follow
+    for broken in ("", "garbage", "# Roadmap: alpha\n\x00\xff\n## Slices\n| x |", cut, cut_after_a_row,
+                   text.replace("status: setup", "status: someday"), text.replace("| id | title |", "| key | title |")):
+        sketch = rs.sketch_roadmap(broken, "alpha")
+        assert sketch["unreadable"] is True, broken[:80]
+        assert sketch["slug"] == "alpha" and sketch["open"] is True
+    assert [row["id"] for row in rs.sketch_roadmap(cut, "alpha")["slices"]] == ["api"]
+    assert rs.sketch_roadmap(text, "alpha")["unreadable"] is False
+
+
+@needs_git
+def test_teammates_lists_the_other_installations_open_roadmap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ROADMAP_NO_FETCH", raising=False)
+    monkeypatch.delenv("GITSTATE_NO_FETCH", raising=False)
+    origin, a, b = make_team(tmp_path)
+    as_installation(monkeypatch, "ana-pc")
+    _team_roadmap(a)
+    as_installation(monkeypatch, "ben-pc")
+    assert rs.teammate_roadmaps(b)["roadmaps"] == []  # pushed after b's last fetch
+    payload = rs.teammate_roadmaps(b, fetch=True)  # fetches by itself
+    assert payload["trunk"] == "main" and payload["other_trunk"] is None
+    assert [(r["slug"], r["owner_id"], r["owner_label"], r["open"], r["status"]) for r in payload["roadmaps"]] == [
+        ("alpha", "ana-pc", "Ana", True, "setup"),
+    ]
+    assert payload["ids"] == ["api", "ui", "docs"]
+    assert rs.teammate_roadmaps(b) == payload  # after the fetch, without one
+    origin.rename(tmp_path / "gone.git")  # origin cannot be reached: the refs already here are read
+    assert rs.teammate_roadmaps(b, fetch=True) == payload
+
+
+@needs_git
+def test_teammates_is_empty_for_the_owner_and_without_a_remote(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _origin, a, _b = make_team(tmp_path)
+    as_installation(monkeypatch, "ana-pc")
+    _team_roadmap(a)
+    empty = {"trunk": None, "other_trunk": None, "roadmaps": [], "ids": [], "other_roadmaps": []}
+    assert rs.teammate_roadmaps(a) == empty
+    alone = tmp_path / "alone"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(alone)], check=True)
+    assert rs.teammate_roadmaps(alone, fetch=True) == empty
+
+
+@needs_git
+def test_a_released_roadmap_is_listed_closed_and_gives_no_ids(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _origin, a, b = make_team(tmp_path)
+    as_installation(monkeypatch, "ana-pc")
+    _team_roadmap(a, status="released")
+    as_installation(monkeypatch, "ben-pc")
+    git(b, "fetch", "-q", "origin")
+    payload = rs.teammate_roadmaps(b)
+    assert [(r["slug"], r["status"], r["open"]) for r in payload["roadmaps"]] == [("alpha", "released", False)]
+    assert payload["ids"] == [] and payload["trunk"] is None
+
+
+@needs_git
+def test_mains_stale_copy_of_a_roadmap_closed_on_dev_does_not_count(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _origin, a, b = make_team(tmp_path)
+    as_installation(monkeypatch, "ana-pc")
+    state = _team_roadmap(a, status="merged")
+    git(a, "checkout", "-q", "-b", "dev")
+    state.header["status"] = "released"
+    rs.save_state(state)
+    _push_state(a, "alpha", "dev")
+    as_installation(monkeypatch, "ben-pc")
+    git(b, "fetch", "-q", "origin")
+    payload = rs.teammate_roadmaps(b)
+    assert payload == {"trunk": None, "other_trunk": None, "roadmaps": [], "ids": [], "other_roadmaps": []}
+    # control: without the released dev copy, main's merged copy is an open teammate's roadmap
+    git(a, "push", "-q", "origin", "--delete", "dev")
+    git(b, "fetch", "-q", "--prune", "origin")
+    assert rs.teammate_roadmaps(b)["ids"] == ["api", "ui", "docs"]
+
+
+@needs_git
+def test_teammates_picks_dev_when_the_open_roadmap_is_there(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _origin, a, b = make_team(tmp_path)
+    as_installation(monkeypatch, "ana-pc")
+    git(a, "checkout", "-q", "-b", "dev")
+    _team_roadmap(a, branch="dev")
+    as_installation(monkeypatch, "ben-pc")
+    git(b, "fetch", "-q", "origin")
+    payload = rs.teammate_roadmaps(b)
+    assert payload["trunk"] == "dev" and payload["other_trunk"] is None
+    assert [r["slug"] for r in payload["roadmaps"]] == ["alpha"] and payload["ids"] == ["api", "ui", "docs"]
+
+
+@needs_git
+def test_a_clone_set_to_main_is_told_of_the_roadmap_open_on_dev(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _origin, a, b = make_team(tmp_path)
+    as_installation(monkeypatch, "ana-pc")
+    git(a, "checkout", "-q", "-b", "dev")
+    _team_roadmap(a, branch="dev")
+    as_installation(monkeypatch, "ben-pc")
+    git(b, "fetch", "-q", "origin")
+    git(b, "config", "roadmap.trunk", "main")
+    payload = rs.teammate_roadmaps(b)
+    assert [r["slug"] for r in payload.pop("other_roadmaps")] == ["alpha"]
+    assert payload == {"trunk": None, "other_trunk": "dev", "roadmaps": [], "ids": []}
+
+
+@needs_git
+def test_teammates_names_the_roadmaps_on_the_other_trunk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """On a clone set to `main` while Ana's roadmap is open on `dev`, `other_roadmaps` names it (slug, owner, status)
+    for intake's one-trunk stop; `roadmaps`, `trunk` and `ids` keep their meaning. A closed roadmap there is left out,
+    and with no other trunk the list is empty."""
+    _origin, a, b = make_team(tmp_path)
+    as_installation(monkeypatch, "ana-pc")
+    git(a, "checkout", "-q", "-b", "dev")
+    _team_roadmap(a, branch="dev")
+    _team_roadmap(a, slug="older", status="released", branch="dev")
+    as_installation(monkeypatch, "ben-pc")
+    git(b, "fetch", "-q", "origin")
+    git(b, "config", "roadmap.trunk", "main")
+    payload = rs.teammate_roadmaps(b)
+    assert payload["other_trunk"] == "dev" and payload["roadmaps"] == [] and payload["trunk"] is None
+    assert payload["ids"] == []
+    assert [(r["slug"], r["owner_id"], r["owner_label"], r["status"], r["open"], r["unreadable"])
+            for r in payload["other_roadmaps"]] == [("alpha", "ana-pc", "Ana", "setup", True, False)]
+    assert set(payload["other_roadmaps"][0]) == set(rs.sketch_roadmap("", "x")), "the shape of a `roadmaps` entry"
+    proc = run_cli(b, "teammates")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert json.loads(proc.stdout) == payload
+    git(b, "config", "roadmap.trunk", "dev")  # set to the teammate's trunk: no other trunk, nothing listed there
+    on_dev = rs.teammate_roadmaps(b)
+    assert on_dev["other_trunk"] is None and on_dev["other_roadmaps"] == []
+    assert [r["slug"] for r in on_dev["roadmaps"] if r["open"]] == ["alpha"]
+
+
+@needs_git
+def test_cli_teammates_prints_json_and_exits_0_with_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ROADMAP_NO_FETCH", raising=False)
+    monkeypatch.delenv("GITSTATE_NO_FETCH", raising=False)
+    origin, a, b = make_team(tmp_path)
+    as_installation(monkeypatch, "ben-pc")
+    proc = run_cli(b, "teammates")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert json.loads(proc.stdout) == {"trunk": None, "other_trunk": None, "roadmaps": [], "ids": [], "other_roadmaps": []}
+    as_installation(monkeypatch, "ana-pc")
+    _team_roadmap(a)
+    as_installation(monkeypatch, "ben-pc")
+    proc = run_cli(b, "teammates", "--fetch")  # a pushed after b's last fetch: the command fetches
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    payload = json.loads(proc.stdout)
+    assert [r["slug"] for r in payload["roadmaps"]] == ["alpha"] and payload["ids"] == ["api", "ui", "docs"]
+    origin.rename(tmp_path / "gone.git")  # a fetch that cannot reach origin is not an error
+    proc = run_cli(b, "teammates", "--fetch")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert json.loads(proc.stdout) == payload
+
+
+@needs_git
+def test_a_roadmap_without_owner_on_origin_is_mine_on_its_owners_clone_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _origin, a, b = make_team(tmp_path)
+    as_installation(monkeypatch, "ana-pc")
+    state = rs.init_state("alpha", a, TRIAGE, root=a)
+    state.path = a / rs.STATE_DIR / "alpha.md"
+    _write_state_text(state, _without_owner(rs.render_state(state)))  # written before the owner key
+    rs.marker_write(state, a)
+    _push_state(a, "alpha")
+    assert rs.teammate_roadmaps(a)["roadmaps"] == []
+    as_installation(monkeypatch, "ben-pc")
+    git(b, "pull", "-q", "--ff-only", "origin", "main")  # b's checkout holds the same file
+    payload = rs.teammate_roadmaps(b)
+    assert [(r["slug"], r["owner_id"], r["open"]) for r in payload["roadmaps"]] == [("alpha", "", True)]
+    assert payload["ids"] == ["api", "ui", "docs"]
+
+
+# --------------------------------------------------------------------------
+# every command works on this installation's roadmap
+# --------------------------------------------------------------------------
+
+
+def _anas_roadmap_in_bens_clone(monkeypatch: pytest.MonkeyPatch, a: Path, b: Path, status: str = "setup",
+                                home: Path | None = None) -> None:
+    """Ana opens `alpha` (slices api, ui, docs) and pushes it; Ben pulls it into his checkout. Ends as Ben."""
+    as_installation(monkeypatch, "ana-pc")
+    state = rs.init_state("alpha", home or a, TRIAGE, root=a)
+    state.header["status"] = status
+    state.path = a / rs.STATE_DIR / "alpha.md"
+    rs.save_state(state)
+    rs.marker_write(state, a)
+    _push_state(a, "alpha")
+    as_installation(monkeypatch, "ben-pc")
+    git(b, "pull", "-q", "--ff-only", "origin", "main")
+
+
+def _triage_file(tmp_path: Path, ids: tuple[str, ...]) -> Path:
+    path = tmp_path / f"triage-{'-'.join(ids)}.json"
+    path.write_text(json.dumps({"concurrency": 2, "slices": [{"id": i, "title": f"Slice {i}"} for i in ids], "gates": []}),
+                    encoding="utf-8")
+    return path
+
+
+@needs_git
+def test_locate_beside_a_teammates_roadmap_says_no_open_roadmap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ROADMAP_NO_GH", "1")
+    _origin, a, b = make_team(tmp_path)
+    _anas_roadmap_in_bens_clone(monkeypatch, a, b)
+    assert rs.marker_read(b) is None and (b / rs.STATE_DIR / "alpha.md").is_file()
+    with pytest.raises(rs.RoadmapError, match=f"^{rs.NO_ROADMAP}$"):
+        rs.locate_roadmap(b)
+    with pytest.raises(rs.RoadmapError, match=f"^{rs.NO_ROADMAP}$"):
+        rs.find_state_file(b, None)
+
+
+@needs_git
+def test_locate_finds_mine_beside_a_teammates_and_lists_them(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ROADMAP_NO_GH", "1")
+    _origin, a, b = make_team(tmp_path)
+    _anas_roadmap_in_bens_clone(monkeypatch, a, b)
+    state = rs.init_state("beta", b, {"slices": [{"id": "web", "title": "Web"}], "gates": []}, root=b)
+    state.path = b / rs.STATE_DIR / "beta.md"
+    rs.save_state(state)
+    rs.track_roadmap(state, b)
+    found = rs.locate_roadmap(b)
+    assert found["slug"] == "beta" and found["state_file"] == state.path.as_posix()
+    assert found["teammates"] == [{"slug": "alpha", "status": "setup", "owner_label": "Ana"}]
+    rs.marker_clear(b)  # without the marker: the one open roadmap of mine
+    assert rs.locate_roadmap(b)["slug"] == "beta"
+
+
+@needs_git
+def test_alone_locate_has_no_teammates_and_the_same_payload_keys_plus_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ROADMAP_NO_GH", "1")
+    _origin, a, _b = make_team(tmp_path)
+    as_installation(monkeypatch, "ana-pc")
+    _team_roadmap(a)
+    for marker in (True, False):
+        if not marker:
+            rs.marker_clear(a)
+        found = rs.locate_roadmap(a)
+        assert set(found) == LOCATE_KEYS | {"teammates"} and found["teammates"] == []
+        assert found["slug"] == "alpha"
+    out = run_cli(a, "locate")
+    assert out.returncode == 0 and set(json.loads(out.stdout)) == LOCATE_KEYS | {"teammates"}
+
+
+@needs_git
+def test_next_beside_a_teammates_roadmap_points_at_intake_not_at_their_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ROADMAP_NO_GH", "1")
+    _origin, a, b = make_team(tmp_path)
+    _anas_roadmap_in_bens_clone(monkeypatch, a, b, home=tmp_path / "anas-home")  # her home is not on this machine
+    brief = rs.next_brief(b)
+    assert brief["where"] == "No roadmap of yours is open here. Open: alpha (Ana, being planned)."
+    assert brief["next"] == {"command": "/roadmap:intake", "folder": b.resolve().as_posix()}
+    assert brief["home"] is None and brief["resume"] is None
+    assert not any("git worktree add" in line for line in brief["todo"])
+    # Ben on Ana's clone, whose marker names her roadmap and whose home is not here: no recreate either
+    assert "git worktree add" not in json.dumps(rs.next_brief(a))
+
+
+@needs_git
+def test_two_open_roadmaps_of_mine_still_raise_several(tmp_path: Path) -> None:
+    home = make_repo(tmp_path)
+    for slug in ("alpha", "beta"):
+        state = rs.init_state(slug, home, TRIAGE, root=home)
+        state.path = home / rs.STATE_DIR / f"{slug}.md"
+        rs.save_state(state)
+    teammate = rs.init_state("gamma", home, TRIAGE)
+    teammate.header["owner"] = "other-id Ben"
+    teammate.path = home / rs.STATE_DIR / "gamma.md"
+    _write_state_text(teammate, rs.render_state(teammate))
+    with pytest.raises(rs.RoadmapError, match=re.escape("several roadmaps (alpha, beta); pass --slug <slug>")):
+        rs.find_state_file(home, None)
+    with pytest.raises(rs.RoadmapError, match=re.escape("several roadmaps (alpha, beta)")):
+        rs.locate_roadmap(home)
+
+
+@needs_git
+def test_next_after_a_lost_id_points_at_takeover_and_runs_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ROADMAP_NO_GH", "1")
+    monkeypatch.setenv(rs.INSTALLATION_ENV, "id-one")
+    home = make_repo(tmp_path)
+    state = rs.init_state("alpha", home, TRIAGE, root=home)
+    state.path = home / rs.STATE_DIR / "alpha.md"
+    rs.save_state(state)
+    rs.track_roadmap(state, home)
+    written = state.path.read_bytes()
+    monkeypatch.setenv(rs.INSTALLATION_ENV, "id-two")  # the data folder was removed: a new id
+    brief = rs.next_brief(home)
+    posix = home.resolve().as_posix()
+    assert brief["where"] == (
+        f"Roadmap alpha is recorded for another installation (t), but its home ({posix}) is on this machine."
+        " After the plugin was installed again: /roadmap:takeover alpha."
+    )
+    assert brief["next"] is None and brief["todo"] == [] and brief["resume"] is None and brief["go"] is False
+    assert state.path.read_bytes() == written and rs.marker_read(home)["slug"] == "alpha"
+
+
+@needs_git
+def test_status_run_from_a_teammates_clone_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ROADMAP_NO_GH", "1")
+    _origin, a, b = make_team(tmp_path)
+    _anas_roadmap_in_bens_clone(monkeypatch, a, b)
+    out = run_cli(b, "status")
+    assert out.returncode == 1 and json.loads(out.stdout) == {"error": "no open roadmap in this repository"}
+    out = run_cli(b, "status", "--slug", "alpha")
+    assert out.returncode == 1 and "roadmap alpha belongs to Ana" in json.loads(out.stdout)["error"]
+
+
+@needs_git
+def test_pr_check_refuses_a_branch_that_changes_a_teammates_state_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ROADMAP_NO_FETCH", raising=False)
+    monkeypatch.delenv("GITSTATE_NO_FETCH", raising=False)
+    home = make_repo(tmp_path, trunk="dev")
+    state = make_state(home)
+    _commit_state(home)
+    base_sha = git(home, "rev-parse", "origin/dev")
+    wt = tmp_path / "worktrees" / "home-api"
+    git(home, "worktree", "add", "-q", str(wt), "-b", "feature/api", base_sha)
+    rs.apply_set(state, "slice", "api", ["branch=feature/api", f"base-sha={base_sha}"])
+    rs.save_state(state)
+    _commit_state(home)
+    (wt / "api.txt").write_text("api\n", encoding="utf-8")
+    git(wt, "add", "api.txt"); git(wt, "commit", "-q", "-m", "api work"); git(wt, "push", "-q", "origin", "feature/api")
+    _fake_gh(monkeypatch, [_pr_record(11, "OPEN", git(wt, "rev-parse", "HEAD"))])
+    assert rs.pr_check(state, home, "api", "dev")["problems"] == []
+    teammate = rs.init_state("alpha", tmp_path / "anas-home", TRIAGE)
+    teammate.header["owner"] = "ana-pc Ana"
+    teammate.path = wt / rs.STATE_DIR / "alpha.md"
+    _write_state_text(teammate, rs.render_state(teammate))
+    git(wt, "add", "docs"); git(wt, "commit", "-q", "-m", "a teammate's roadmap"); git(wt, "push", "-q", "origin", "feature/api")
+    _fake_gh(monkeypatch, [_pr_record(11, "OPEN", git(wt, "rev-parse", "HEAD"))])
+    check = rs.pr_check(state, home, "api", "dev")
+    assert check["ok"] is False
+    assert check["problems"][-1] == f"the branch changes the roadmap's state file: {rs.STATE_DIR}/alpha.md"
+
+
+@needs_git
+def test_init_refuses_a_slice_id_a_teammate_uses_and_writes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _origin, a, b = make_team(tmp_path)
+    _anas_roadmap_in_bens_clone(monkeypatch, a, b)
+    before = git(b, "status", "--porcelain")
+    out = run_cli(b, "init", "beta", "--home", str(b), "--from", str(_triage_file(tmp_path, ("web", "ui"))))
+    assert out.returncode == 1, out.stdout
+    assert json.loads(out.stdout) == {"error": "slice id ui is used by roadmap alpha (Ana): choose another"}
+    assert not (b / rs.STATE_DIR / "beta.md").exists() and not (b / rs.STATE_DIR / f"beta{rs.YOU_SUFFIX}").exists()
+    assert git(b, "status", "--porcelain") == before and rs.marker_read(b) is None
+    assert not any(entry.get("slug") == "beta" for entry in rs.registry_list())
+    out = run_cli(b, "init", "beta", "--home", str(b), "--from", str(_triage_file(tmp_path, ("web",))))
+    assert out.returncode == 0, out.stdout
+
+
+@needs_git
+def test_init_accepts_an_id_of_a_released_teammates_roadmap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _origin, a, b = make_team(tmp_path)
+    _anas_roadmap_in_bens_clone(monkeypatch, a, b, status="released")
+    out = run_cli(b, "init", "beta", "--home", str(b), "--from", str(_triage_file(tmp_path, ("api", "ui"))))
+    assert out.returncode == 0, out.stdout
+    assert rs.load_state(b, "beta").header["owner"].startswith("ben-pc ")
+
+
+@needs_git
+def test_a_teammates_file_this_version_cannot_parse_breaks_none_of_my_commands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ROADMAP_NO_GH", "1")
+    monkeypatch.setenv("ROADMAP_NO_FETCH", "1")
+    _origin, a, b = make_team(tmp_path)
+    as_installation(monkeypatch, "ana-pc")
+    _team_roadmap(a)
+    newer = a / rs.STATE_DIR / "alpha.md"  # as a newer version writes it: a header key this one does not know
+    newer.write_text(newer.read_text(encoding="utf-8").replace("status: setup\n", "status: setup\nfuture: x\n"),
+                     encoding="utf-8")
+    _push_state(a, "alpha")
+    as_installation(monkeypatch, "ben-pc")
+    git(b, "pull", "-q", "--ff-only", "origin", "main")
+    with pytest.raises(rs.RoadmapError):
+        rs.parse_state((b / rs.STATE_DIR / "alpha.md").read_text(encoding="utf-8"))
+    out = run_cli(b, "init", "beta", "--home", str(b), "--from", str(_triage_file(tmp_path, ("web",))))
+    assert out.returncode == 0, out.stdout
+    for args in (("locate",), ("next",), ("status", "--no-gh"), ("set", "header", "wave=2"),
+                 ("status", "--no-gh", "--slug", "beta"), ("set", "header", "wave=1", "--slug", "beta")):
+        out = run_cli(b, *args)
+        assert out.returncode == 0, (args, out.stdout, out.stderr)
+    assert json.loads(run_cli(b, "locate").stdout)["slug"] == "beta"
+    assert rs.load_state(b, "beta").header["wave"] == "1"
+
+
+@needs_git
+def test_no_command_with_a_teammates_slug_changes_its_files_the_marker_or_the_registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ROADMAP_NO_GH", "1")
+    monkeypatch.setenv("ROADMAP_NO_FETCH", "1")
+    _origin, a, b = make_team(tmp_path)
+    _anas_roadmap_in_bens_clone(monkeypatch, a, b)
+    triage = _triage_file(tmp_path, ("web",))
+    text = tmp_path / "text.md"
+    text.write_text("a line\n", encoding="utf-8")
+    # every subcommand that can write for a roadmap: its state file, .you.md, CLAUDE.md, TODOS.md,
+    # the marker or the registry (and the board, the worktrees, the run files)
+    writers: list[tuple[str, ...]] = [
+        ("status",), ("set", "header", "wave=2"), ("set", "slice", "api", "size=L"), ("log", "a line"),
+        ("go", "on"), ("go", "off"), ("tick", "keys"), ("todo", "add"), ("todo", "tick", "api"),
+        ("rules", "install"), ("rules", "retire"), ("marker", "write"), ("marker", "clear"),
+        ("you", "render"), ("you", "delete"), ("manifest",), ("waves", "derive"), ("collisions",),
+        ("slices", "add", "--from", str(triage)), ("tune", "add", "--from", str(triage)),
+        ("context", "set", "api", "--from", str(text)), ("mark", "smoke-start"), ("built", "api"),
+        ("cut", "api", "--clear"), ("relaunch", "api", "--cause", "stalled"), ("launched", "api"),
+        ("limit", "back"), ("gates", "auto-tick"), ("agent", "start", "plan-api", "--role", "planner"),
+        ("integrate", "record", "--pr", "5"), ("baseline", "capture"), ("worktrees", "remove"),
+        ("board", "start"), ("board", "stop"), ("runfiles",), ("runfiles", "--clear"),
+        ("models", "set", "--top", "opus"), ("kickoff", "lead", "--out", str(tmp_path / "k.md")),
+        ("codex", "prompt", "api", "--out", str(tmp_path / "c.md")), ("dispatch",),
+    ]
+    for args in writers:
+        out = run_cli(b, *args, "--slug", "alpha")
+        assert out.returncode == 1, (args, out.stdout, out.stderr)
+        assert "roadmap alpha belongs to Ana" in out.stdout, (args, out.stdout, out.stderr)
+    assert git(b, "status", "--porcelain") == ""
+    assert rs.marker_read(b) is None
+    assert not any(entry.get("slug") == "alpha" for entry in rs.registry_list())
+    assert not (tmp_path / "k.md").exists() and not (tmp_path / "c.md").exists()
+
+
+# --------------------------------------------------------------------------
+# trunk push: two machines pushing one trunk, never forced
+# --------------------------------------------------------------------------
+
+
+def _lf(clone: Path, rel: str, text: str, append: bool = False) -> None:
+    """Write (or append to) a file with `\n` line ends, as both clones store it."""
+    path = clone / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a" if append else "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
+
+
+def _two_roadmaps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                  files: dict[str, str] | None = None) -> tuple[Path, Path, Path]:
+    """`make_team`, with `files` (path: text) committed and pushed first, then Ana's roadmap `alpha` opened in
+    `a` and Ben's `beta` in `b`, both pushed; both clones end at origin's head. Ends as Ben."""
+    origin, a, b = make_team(tmp_path)
+    if files:
+        for rel, text in files.items():
+            _lf(a, rel, text)
+        git(a, "add", *files)
+        git(a, "commit", "-q", "-m", "Add the shared files")
+        git(a, "push", "-q", "origin", "main")
+    as_installation(monkeypatch, "ana-pc")
+    _team_roadmap(a, "alpha")
+    as_installation(monkeypatch, "ben-pc")
+    git(b, "pull", "-q", "--ff-only", "origin", "main")
+    _team_roadmap(b, "beta")
+    git(a, "pull", "-q", "--ff-only", "origin", "main")
+    return origin, a, b
+
+
+def _bookkeeping(clone: Path, slug: str, line: str, *paths: str) -> str:
+    """As the installation now set: one more Log line in `slug`'s state file, committed with `paths` as
+    `Update roadmap <slug>`. Returns the commit's sha."""
+    state = rs.load_state(clone, slug)
+    rs.append_log(state, line)
+    rs.save_state(state)
+    git(clone, "add", rs.STATE_DIR, *paths)
+    git(clone, "commit", "-q", "-m", f"Update roadmap {slug}")
+    return git(clone, "rev-parse", "HEAD")
+
+
+def _origin_head(origin: Path) -> str:
+    return git(origin, "rev-parse", "main")
+
+
+def _origin_file(origin: Path, rel: str) -> str:
+    return subprocess.run(["git", "show", f"main:{rel}"], cwd=origin, capture_output=True, encoding="utf-8",
+                          check=True).stdout
+
+
+def _no_marker_in(origin: Path) -> bool:
+    """`<<<<<<<` is in no file of origin's `main`."""
+    return subprocess.run(["git", "grep", "-q", "<<<<<<<", "main"], cwd=origin).returncode == 1
+
+
+def _no_rebase_left(clone: Path) -> None:
+    for name in ("rebase-merge", "rebase-apply"):
+        assert not (clone / git(clone, "rev-parse", "--git-path", name)).exists(), name
+    assert git(clone, "stash", "list") == "", "the autostash was put back"
+
+
+def _checkout_facts(clone: Path) -> dict[str, str]:
+    return {"head": git(clone, "rev-parse", "HEAD"), "index": git(clone, "ls-files", "-s"),
+            "status": git(clone, "status", "--porcelain"), "diff": git(clone, "diff")}
+
+
+def _record_git(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """Every git call the state script makes from now on, as its argument list; the real git still runs."""
+    calls: list[list[str]] = []
+    for owner, name in ((rs.gs, "_git"), (rs, "_git_in_english")):  # the push runs with git's messages in English
+        real = getattr(owner, name)
+
+        def recorder(args: list[str], cwd: Path, *rest: Any, real: Any = real, **kw: Any) -> subprocess.CompletedProcess[str]:
+            calls.append(list(args))
+            return real(args, cwd, *rest, **kw)
+
+        monkeypatch.setattr(owner, name, recorder)
+    return calls
+
+
+def _verbs(calls: list[list[str]]) -> list[str]:
+    """The calls that reach origin or rewrite the trunk, by verb."""
+    return [verb for args in calls for verb in ("fetch", "push", "rebase") if verb in args[:3]]
+
+
+NOTHING_PUSHED = {"pushed": False, "replayed": 0, "recompile": False}
+
+
+@needs_git
+def test_trunk_push_alone_is_one_plain_push(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    origin, a, _b = make_team(tmp_path)
+    as_installation(monkeypatch, "ana-pc")
+    _team_roadmap(a)
+    head = _bookkeeping(a, "alpha", "a bookkeeping line")
+    calls = _record_git(monkeypatch)
+    assert rs.trunk_push(a, "main", "alpha") == {"pushed": True, "replayed": 0, "recompile": False}
+    assert [args for args in calls if _verbs([args])] == [["push", "origin", "main:main"]], "no fetch, no rebase"
+    assert _origin_head(origin) == head == git(a, "rev-parse", "HEAD")
+
+
+@needs_git
+def test_trunk_push_with_nothing_unpushed_does_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    origin, a, _b = make_team(tmp_path)
+    as_installation(monkeypatch, "ana-pc")
+    _team_roadmap(a)
+    head = _origin_head(origin)
+    calls = _record_git(monkeypatch)
+    assert rs.trunk_push(a, "main", "alpha") == NOTHING_PUSHED
+    assert _verbs(calls) == []
+    out = run_cli(a, "trunk", "push")
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert json.loads(out.stdout) == NOTHING_PUSHED
+    assert _origin_head(origin) == head
+
+
+@needs_git
+def test_cli_trunk_push_prints_the_payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    origin, a, b = _two_roadmaps(tmp_path, monkeypatch)
+    as_installation(monkeypatch, "ana-pc")
+    head = _bookkeeping(a, "alpha", "a bookkeeping line")
+    out = run_cli(a, "trunk", "push")
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert json.loads(out.stdout) == {"pushed": True, "replayed": 0, "recompile": False}
+    assert _origin_head(origin) == head
+    as_installation(monkeypatch, "ben-pc")
+    refused = run_cli(b, "trunk", "push", "--slug", "alpha")  # a teammate's roadmap is not this machine's to push
+    assert refused.returncode == 1 and "roadmap alpha belongs to Ana" in refused.stdout, refused.stdout
+    as_installation(monkeypatch, "ana-pc")
+    _lf(a, "docs/roadmap/beta.md", "a line in Ben's file\n", append=True)
+    sha = _bookkeeping(a, "alpha", "another line", "docs/roadmap/beta.md")
+    failed = run_cli(a, "trunk", "push")
+    assert failed.returncode == 1
+    assert json.loads(failed.stdout) == {
+        "error": f"an unpushed commit changes roadmap beta's file: {sha[:7]} Update roadmap alpha"}
+    assert _origin_head(origin) == head
+
+
+@needs_git
+def test_a_rejected_push_is_replayed_on_the_teammates_commits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    origin, a, b = _two_roadmaps(tmp_path, monkeypatch)
+    as_installation(monkeypatch, "ana-pc")
+    anas = _bookkeeping(a, "alpha", "Ana's line")
+    assert rs.trunk_push(a, "main", "alpha")["pushed"] is True
+    as_installation(monkeypatch, "ben-pc")
+    _bookkeeping(b, "beta", "Ben's line")
+    assert rs.trunk_push(b, "main", "beta") == {"pushed": True, "replayed": 1, "recompile": False}
+    assert _origin_head(origin) == git(b, "rev-parse", "HEAD")
+    assert git(b, "rev-parse", "HEAD~1") == anas, "Ben's commit lands on top of Ana's"
+    assert "Ana's line" in _origin_file(origin, "docs/roadmap/alpha.md")
+    assert "Ben's line" in _origin_file(origin, "docs/roadmap/beta.md")
+    assert git(origin, "rev-list", "--merges", "main") == "", "no merge commit"
+
+
+@needs_git
+def test_both_appending_to_TODOS_md_keeps_both_lines(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    before = "# TODOS\n\n- [ ] one\n- [ ] two\n- [ ] one\n"
+    origin, a, b = _two_roadmaps(tmp_path, monkeypatch, {"TODOS.md": before})
+    as_installation(monkeypatch, "ana-pc")
+    _lf(a, "TODOS.md", "- [ ] from Ana\n", append=True)
+    _bookkeeping(a, "alpha", "Ana's line", "TODOS.md")
+    assert rs.trunk_push(a, "main", "alpha")["pushed"] is True
+    as_installation(monkeypatch, "ben-pc")
+    _lf(b, "TODOS.md", "- [ ] from Ben\n", append=True)
+    _bookkeeping(b, "beta", "Ben's line", "TODOS.md")
+    assert rs.trunk_push(b, "main", "beta") == {"pushed": True, "replayed": 1, "recompile": False}
+    after = _origin_file(origin, "TODOS.md").split("\n")
+    assert after[-1] == "" and sorted(after[-3:-1]) == ["- [ ] from Ana", "- [ ] from Ben"], after
+    old = before.split("\n")
+    for line in set(old):
+        assert after.count(line) == old.count(line), (line, after)
+    assert _no_marker_in(origin)
+    assert "<<<<<<<" not in (b / "TODOS.md").read_text(encoding="utf-8")
+
+
+@needs_git
+def test_a_conflict_outside_the_union_files_aborts_and_names_the_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    origin, a, b = _two_roadmaps(tmp_path, monkeypatch, {"notes.txt": "notes\n"})
+    as_installation(monkeypatch, "ana-pc")
+    _lf(a, "README.md", "hi from Ana\n")
+    _bookkeeping(a, "alpha", "Ana's line", "README.md")
+    assert rs.trunk_push(a, "main", "alpha")["pushed"] is True
+    pushed = _origin_head(origin)
+    as_installation(monkeypatch, "ben-pc")
+    _lf(b, "README.md", "hi from Ben\n")
+    _bookkeeping(b, "beta", "Ben's line", "README.md")
+    _lf(b, "notes.txt", "Ben's uncommitted note\n", append=True)
+    facts = _checkout_facts(b)
+    with pytest.raises(rs.RoadmapError, match="conflict in README.md") as raised:
+        rs.trunk_push(b, "main", "beta")
+    assert str(raised.value) == "cannot replay onto origin/main: conflict in README.md"
+    assert _checkout_facts(b) == facts, "branch head, index and working tree as before"
+    assert (b / "README.md").read_text(encoding="utf-8") == "hi from Ben\n"
+    assert (b / "notes.txt").read_text(encoding="utf-8") == "notes\nBen's uncommitted note\n"
+    assert git(b, "diff", "--name-only") == "notes.txt", "the change is still there and still uncommitted"
+    _no_rebase_left(b)
+    assert _origin_head(origin) == pushed, "nothing was pushed"
+    probe = os.open(str(rs._state_lock_path(b / rs.STATE_DIR / "beta.md")), os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        rs._lock_file(probe, "probe", wait=0)  # the lock is free
+        rs._unlock_file(probe)
+    finally:
+        os.close(probe)
+    out = run_cli(b, "set", "slice", "api", "size=L")
+    assert out.returncode == 0, out.stdout + out.stderr
+    # the same rejected push with a tracked file staged: refused before the rebase, the index untouched
+    git(b, "add", "notes.txt")
+    staged = {"cached": git(b, "diff", "--cached", "--name-only"), "status": git(b, "status", "--porcelain"),
+              "head": git(b, "rev-parse", "HEAD"), "bytes": (b / "notes.txt").read_bytes()}
+    assert staged["cached"] == "notes.txt"
+    with pytest.raises(rs.RoadmapError, match="are staged") as raised:
+        rs.trunk_push(b, "main", "beta")
+    assert str(raised.value) == "cannot replay onto origin/main: notes.txt are staged: commit or unstage them"
+    assert {"cached": git(b, "diff", "--cached", "--name-only"), "status": git(b, "status", "--porcelain"),
+            "head": git(b, "rev-parse", "HEAD"), "bytes": (b / "notes.txt").read_bytes()} == staged
+    assert _origin_head(origin) == pushed, "nothing was pushed"
+    _no_rebase_left(b)
+
+
+@needs_git
+def test_an_unpushed_commit_on_a_teammates_state_file_is_refused_before_any_push(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    origin, _a, b = _two_roadmaps(tmp_path, monkeypatch)
+    head = _origin_head(origin)
+    calls = _record_git(monkeypatch)
+    for rel in ("docs/roadmap/alpha.you.md", "docs/roadmap/alpha.md"):
+        _lf(b, rel, "a line in Ana's file\n", append=True)
+        git(b, "add", rel)
+        git(b, "commit", "-q", "-m", "Update roadmap beta")
+        sha = git(b, "rev-parse", "HEAD")
+        with pytest.raises(rs.RoadmapError) as raised:
+            rs.trunk_push(b, "main", "beta")
+        assert str(raised.value) == f"an unpushed commit changes roadmap alpha's file: {sha[:7]} Update roadmap beta"
+    assert _verbs(calls) == [], "refused before any push"
+    assert _origin_head(origin) == head
+
+
+@needs_git
+def test_an_unpushed_merge_is_not_replayed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    origin, a, b = _two_roadmaps(tmp_path, monkeypatch)
+    as_installation(monkeypatch, "ana-pc")
+    _bookkeeping(a, "alpha", "Ana's line")
+    assert rs.trunk_push(a, "main", "alpha")["pushed"] is True
+    pushed = _origin_head(origin)
+    as_installation(monkeypatch, "ben-pc")
+    git(b, "checkout", "-q", "-b", "side")
+    _lf(b, "side.txt", "side\n")
+    git(b, "add", "side.txt")
+    git(b, "commit", "-q", "-m", "Side work")
+    git(b, "checkout", "-q", "main")
+    git(b, "merge", "-q", "--no-ff", "-m", "Merge side", "side")
+    head = _bookkeeping(b, "beta", "Ben's line")
+    calls = _record_git(monkeypatch)
+    with pytest.raises(rs.RoadmapError) as raised:
+        rs.trunk_push(b, "main", "beta")
+    assert str(raised.value) == "the trunk main holds an unpushed merge: push it by hand"
+    assert "rebase" not in _verbs(calls)
+    assert git(b, "rev-parse", "HEAD") == head and _origin_head(origin) == pushed
+
+
+@needs_git
+def test_a_replay_keeps_uncommitted_log_lines_of_the_state_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    origin, a, b = _two_roadmaps(tmp_path, monkeypatch)
+    as_installation(monkeypatch, "ana-pc")
+    _bookkeeping(a, "alpha", "Ana's line")
+    rs.trunk_push(a, "main", "alpha")
+    as_installation(monkeypatch, "ben-pc")
+    _bookkeeping(b, "beta", "Ben's committed line")
+    state = rs.load_state(b, "beta")
+    rs.append_log(state, "Ben's line not committed yet")
+    rs.save_state(state)
+    assert rs.trunk_push(b, "main", "beta") == {"pushed": True, "replayed": 1, "recompile": False}
+    assert "Ben's line not committed yet" in (b / rs.STATE_DIR / "beta.md").read_text(encoding="utf-8")
+    assert git(b, "diff", "--name-only") == "docs/roadmap/beta.md", "still uncommitted"
+    assert "+- " in git(b, "diff") and "Ben's line not committed yet" in git(b, "diff")
+    on_origin = _origin_file(origin, "docs/roadmap/beta.md")
+    assert "Ben's committed line" in on_origin and "not committed yet" not in on_origin
+    _no_rebase_left(b)
+
+
+@needs_git
+def test_a_replay_keeps_the_users_unrelated_uncommitted_work(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    origin, a, b = _two_roadmaps(tmp_path, monkeypatch, {"notes.txt": "notes\n"})
+    as_installation(monkeypatch, "ana-pc")
+    _bookkeeping(a, "alpha", "Ana's line")
+    rs.trunk_push(a, "main", "alpha")
+    as_installation(monkeypatch, "ben-pc")
+    _bookkeeping(b, "beta", "Ben's line")
+    _lf(b, "notes.txt", "Ben's own work\n", append=True)
+    assert rs.trunk_push(b, "main", "beta") == {"pushed": True, "replayed": 1, "recompile": False}
+    assert (b / "notes.txt").read_text(encoding="utf-8") == "notes\nBen's own work\n"
+    assert git(b, "diff", "--name-only") == "notes.txt"
+    assert _origin_file(origin, "notes.txt") == "notes\n"
+    _no_rebase_left(b)
+
+
+@needs_git
+def test_a_replay_refuses_when_local_changes_meet_the_trunks_and_touches_nothing(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    origin, a, b = _two_roadmaps(tmp_path, monkeypatch)
+    as_installation(monkeypatch, "ana-pc")
+    _lf(a, "README.md", "hi from Ana\n")
+    _bookkeeping(a, "alpha", "Ana's line", "README.md")
+    rs.trunk_push(a, "main", "alpha")
+    pushed = _origin_head(origin)
+    as_installation(monkeypatch, "ben-pc")
+    _bookkeeping(b, "beta", "Ben's line")
+    _lf(b, "README.md", "Ben is editing this\n")
+    facts = _checkout_facts(b)
+    with pytest.raises(rs.RoadmapError, match="have local changes") as raised:
+        rs.trunk_push(b, "main", "beta")
+    assert str(raised.value) == (
+        "cannot replay onto origin/main: README.md have local changes that the trunk also changed: commit or stash them")
+    assert _checkout_facts(b) == facts
+    assert (b / "README.md").read_text(encoding="utf-8") == "Ben is editing this\n"
+    assert _origin_head(origin) == pushed
+    _no_rebase_left(b)
+
+
+@needs_git
+def test_the_replay_holds_the_state_files_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _origin, a, b = _two_roadmaps(tmp_path, monkeypatch)
+    as_installation(monkeypatch, "ana-pc")
+    _bookkeeping(a, "alpha", "Ana's line")
+    rs.trunk_push(a, "main", "alpha")
+    as_installation(monkeypatch, "ben-pc")
+    _bookkeeping(b, "beta", "Ben's line")
+    lock = rs._state_lock_path(b / rs.STATE_DIR / "beta.md")
+    real_lock, real_git = rs._lock_file, rs.gs._git
+
+    def busy() -> bool:
+        """Another holder of the state file's lock is refused right now."""
+        fd = os.open(str(lock), os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            try:
+                real_lock(fd, "probe", wait=0)
+            except rs.RoadmapError:
+                return True
+            rs._unlock_file(fd)
+            return False
+        finally:
+            os.close(fd)
+
+    locked: list[bool] = []
+    seen: list[tuple[str, bool]] = []
+
+    def lock_recorder(fd: int, what: str = "registry", wait: float | None = None) -> None:
+        locked.append(os.path.samestat(os.fstat(fd), os.stat(lock)))
+        real_lock(fd, what, wait)
+
+    def git_recorder(args: list[str], cwd: Path, *rest: Any, **kw: Any) -> subprocess.CompletedProcess[str]:
+        verbs = _verbs([list(args)])
+        if verbs:
+            seen.append((verbs[0], busy()))
+        return real_git(args, cwd, *rest, **kw)
+
+    def push_recorder(args: list[str], cwd: Path, *rest: Any) -> subprocess.CompletedProcess[str]:
+        seen.append(("push", busy()))
+        return real_push(args, cwd, *rest)
+
+    real_push = rs._git_in_english
+    monkeypatch.setattr(rs, "_lock_file", lock_recorder)
+    monkeypatch.setattr(rs.gs, "_git", git_recorder)
+    monkeypatch.setattr(rs, "_git_in_english", push_recorder)
+    assert rs.trunk_push(b, "main", "beta")["replayed"] == 1
+    assert locked == [True], "the one lock taken is the state file's"
+    assert [verb for verb, _ in seen] == ["push", "fetch", "rebase", "push"]
+    assert all(held for _, held in seen[1:]), seen
+    assert not busy(), "released after the push"
+
+
+def _take_over_alpha(b: Path) -> None:
+    """As Ben: name Ben the owner of Ana's `alpha` in b's copy and commit it."""
+    path = b / rs.STATE_DIR / "alpha.md"
+    state = rs.parse_state(path.read_text(encoding="utf-8"), str(path))
+    state.path = path
+    state.header["owner"] = "ben-pc Ben"
+    rs.save_state(state, takeover=True)
+    git(b, "add", rs.STATE_DIR)
+    git(b, "commit", "-q", "-m", "Update roadmap alpha")
+
+
+@needs_git
+def test_a_push_onto_a_taken_over_roadmap_stops_with_the_new_owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    origin, a, b = make_team(tmp_path)
+    _anas_roadmap_in_bens_clone(monkeypatch, a, b)
+    _take_over_alpha(b)
+    git(b, "push", "-q", "origin", "main")
+    taken = _origin_head(origin)
+    as_installation(monkeypatch, "ana-pc")
+    head = _bookkeeping(a, "alpha", "Ana still runs it")
+    with pytest.raises(rs.RoadmapError, match="taken over by Ben") as raised:
+        rs.trunk_push(a, "main", "alpha")
+    assert str(raised.value) == rs.TAKEN_OVER.format(slug="alpha", label="Ben")
+    assert git(a, "rev-parse", "HEAD") == head and git(a, "rev-list", "--count", "origin/main..main") == "1"
+    assert _origin_head(origin) == taken
+    _no_rebase_left(a)
+
+
+@needs_git
+def test_taken_over_is_none_while_origin_still_names_the_bases_owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _origin, a, b = make_team(tmp_path)
+    _anas_roadmap_in_bens_clone(monkeypatch, a, b)
+    _take_over_alpha(b)  # b's copy names Ben, not pushed yet
+    as_installation(monkeypatch, "ana-pc")
+    _bookkeeping(a, "alpha", "Ana's line")
+    git(a, "push", "-q", "origin", "main")  # origin still names Ana, as the base does
+    as_installation(monkeypatch, "ben-pc")
+    git(b, "fetch", "-q", "origin")
+    assert "owner: ben-pc Ben" in (b / rs.STATE_DIR / "alpha.md").read_text(encoding="utf-8")
+    assert rs.taken_over(b, "main", "alpha") is None
+    as_installation(monkeypatch, "cara-pc")  # a third machine is not told either: the base names Ana too
+    assert rs.taken_over(b, "main", "alpha") is None
+
+
+@needs_git
+def test_a_compile_that_lost_the_race_is_replayed_with_both_machines_pages(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    wiki = {"docs/wiki/index.md": "# Index\n\n- [[start]]\n", "docs/wiki/log.md": "# Log\n\n- 2026-12-01 init\n",
+            "docs/wiki/start.md": "TLDR: start\n"}
+    origin, a, b = _two_roadmaps(tmp_path, monkeypatch, wiki)
+    for clone, who, page in ((a, "ana", "orders"), (b, "ben", "billing")):
+        as_installation(monkeypatch, f"{who}-pc")
+        _lf(clone, f"docs/wiki/entities/{page}.md", f"TLDR: {page}\n")
+        _lf(clone, "docs/wiki/index.md", f"- [[{page}]]\n", append=True)
+        _lf(clone, "docs/wiki/log.md", f"- 2026-12-12 compile {page}\n", append=True)
+        git(clone, "add", "docs/wiki")
+        git(clone, "commit", "-q", "-m", f"Compile {who} {page}-notes")
+        slug = "alpha" if who == "ana" else "beta"
+        expected = {"pushed": True, "replayed": 0 if who == "ana" else 1, "recompile": False}
+        assert rs.trunk_push(clone, "main", slug) == expected
+    listed = git(origin, "ls-tree", "-r", "--name-only", "main", "docs/wiki/entities").splitlines()
+    assert listed == ["docs/wiki/entities/billing.md", "docs/wiki/entities/orders.md"]
+    index, log = _origin_file(origin, "docs/wiki/index.md"), _origin_file(origin, "docs/wiki/log.md")
+    assert "- [[orders]]\n" in index and "- [[billing]]\n" in index and index.count("- [[start]]") == 1
+    assert "compile orders\n" in log and "compile billing\n" in log and log.count("init") == 1
+    assert _no_marker_in(origin)
+    subjects = git(origin, "log", "--format=%s", "-2", "main").splitlines()
+    assert subjects == ["Compile ben billing-notes", "Compile ana orders-notes"]
+
+
+@needs_git
+def test_trunk_sync_fix_uses_trunk_push_for_bookkeeping_commits_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    origin, a, b = _two_roadmaps(tmp_path, monkeypatch)
+    own = rs._cmd(Path(sys.executable).as_posix(), rs.SCRIPT_PATH.as_posix(), "trunk", "push")
+    as_installation(monkeypatch, "ana-pc")
+    _bookkeeping(a, "alpha", "Ana's line")
+    assert rs.trunk_sync_fix(a, "main", "alpha", True) == {
+        "kind": "auto", "commands": [own], "cwd": a.as_posix(),
+        "note": "1 unpushed commits, each roadmap bookkeeping: push them"}
+    as_installation(monkeypatch, "ben-pc")
+    _bookkeeping(b, "beta", "Ben's line")
+    git(b, "push", "-q", "origin", "main")
+    as_installation(monkeypatch, "ana-pc")
+    git(a, "fetch", "-q", "origin")
+    fix = rs.trunk_sync_fix(a, "main", "alpha", True)
+    assert fix["kind"] == "auto" and fix["commands"] == [own] and "diverged" in fix["note"], fix
+    assert rs.trunk_sync_fix(a, "main", "alpha", False)["kind"] == "user", "the replay needs home on the trunk"
+    ran = rs._run_fix_command(own, a)  # the fix runs the script's own trunk push: a replay
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+    assert json.loads(ran.stdout) == {"pushed": True, "replayed": 1, "recompile": False}
+    assert _origin_head(origin) == git(a, "rev-parse", "HEAD") and git(origin, "rev-list", "--merges", "main") == ""
+    # any other unpushed commit: both cases stay ask, as before
+    _lf(a, "src.txt", "code\n")
+    git(a, "add", "src.txt")
+    git(a, "commit", "-q", "-m", "Fix the parser")
+    fix = rs.trunk_sync_fix(a, "main", "alpha", True)
+    assert fix["kind"] == "ask" and fix["commands"] == ["git push origin main:main"] and "Fix the parser" in fix["note"]
+    as_installation(monkeypatch, "ben-pc")
+    git(b, "pull", "-q", "--ff-only", "origin", "main")
+    _bookkeeping(b, "beta", "Ben's second line")
+    git(b, "push", "-q", "origin", "main")
+    as_installation(monkeypatch, "ana-pc")
+    git(a, "fetch", "-q", "origin")
+    fix = rs.trunk_sync_fix(a, "main", "alpha", True)
+    assert fix["kind"] == "ask" and fix["commands"] == ["git merge --no-edit origin/main", "git push origin main:main"]
+    assert "diverged" in fix["note"] and "Fix the parser" in fix["note"]
+
+
+@needs_git
+def test_trunk_push_beside_a_teammates_file_this_version_cannot_parse(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    origin, a, b = _two_roadmaps(tmp_path, monkeypatch)
+    path = a / rs.STATE_DIR / "alpha.md"
+    text = path.read_text(encoding="utf-8").replace("status: setup\n", "status: setup\nfuture: x\n")
+    with pytest.raises(rs.RoadmapError):
+        rs.parse_state(text)
+    for extra in ("", "\nnot a section this version knows\n"):  # Ana's newer version writes it twice
+        _lf(a, "docs/roadmap/alpha.md", text + extra)
+        git(a, "add", rs.STATE_DIR)
+        git(a, "commit", "-q", "-m", "Update roadmap alpha")
+        git(a, "push", "-q", "origin", "main")
+        if not extra:
+            git(b, "pull", "-q", "--ff-only", "origin", "main")  # in Ben's checkout too
+    assert "future: x" in (b / rs.STATE_DIR / "alpha.md").read_text(encoding="utf-8")
+    _bookkeeping(b, "beta", "Ben's line")
+    out = run_cli(b, "trunk", "push")
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert json.loads(out.stdout) == {"pushed": True, "replayed": 1, "recompile": False}
+    assert _origin_head(origin) == git(b, "rev-parse", "HEAD")
+    assert _origin_file(origin, "docs/roadmap/alpha.md") == text + "\nnot a section this version knows\n"
+    assert "Ben's line" in _origin_file(origin, "docs/roadmap/beta.md")
+
+
+def _refusing_hook(origin: Path, moves: bool) -> None:
+    """A real `pre-receive` hook in the bare remote: it counts every push in `pushes.log`, says why it refuses,
+    and refuses. With `moves`, it first adds a commit to the remote's `main`, as a teammate's push would (out
+    of the push's quarantine, so the commit stays)."""
+    move = (
+        "unset GIT_QUARANTINE_PATH GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES\n"
+        "export GIT_AUTHOR_NAME=Ana GIT_AUTHOR_EMAIL=ana GIT_COMMITTER_NAME=Ana GIT_COMMITTER_EMAIL=ana\n"
+        "moved=$(git commit-tree -p main -m 'a teammate pushed first' main^{tree})\n"
+        "git update-ref refs/heads/main \"$moved\"\n"
+    ) if moves else ""
+    hook = origin / "hooks" / "pre-receive"
+    script = "#!/bin/sh\necho push >> pushes.log\n" + move + "echo 'the trunk is frozen for the release' >&2\nexit 1\n"
+    hook.write_bytes(script.encode("utf-8"))
+    hook.chmod(0o755)
+
+
+def _pushes(origin: Path) -> list[str]:
+    return (origin / "pushes.log").read_text(encoding="utf-8").split()
+
+
+@needs_git
+def test_a_push_that_is_always_rejected_stops_after_three_rounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    origin, a, _b = make_team(tmp_path)
+    as_installation(monkeypatch, "ana-pc")
+    _team_roadmap(a)
+    _bookkeeping(a, "alpha", "a line origin never takes")
+    _refusing_hook(origin, moves=True)  # each refused push leaves a new commit on origin's main
+    before = _origin_head(origin)
+    calls = _record_git(monkeypatch)
+    with pytest.raises(rs.RoadmapError) as raised:
+        rs.trunk_push(a, "main", "alpha")
+    assert str(raised.value) == "origin/main keeps moving: try again"
+    assert _pushes(origin) == ["push"] * rs.PUSH_ATTEMPTS == ["push"] * 3
+    assert _verbs(calls) == ["push", "fetch", "rebase", "push", "fetch", "rebase", "push"]
+    assert git(origin, "rev-list", "--count", f"{before}..main") == "3", "the remote really kept moving"
+    assert git(a, "log", "-1", "--format=%s") == "Update roadmap alpha"
+    assert "a line origin never takes" in (a / rs.STATE_DIR / "alpha.md").read_text(encoding="utf-8")
+    assert git(a, "rev-list", "--count", "origin/main..main") == "1", "the local commit is still there, unpushed"
+    assert "a line origin never takes" not in _origin_file(origin, "docs/roadmap/alpha.md")
+    _no_rebase_left(a)
+
+
+@needs_git
+def test_a_push_the_remote_refuses_without_moving_fails_once_with_gits_reason(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    origin, a, _b = make_team(tmp_path)
+    as_installation(monkeypatch, "ana-pc")
+    _team_roadmap(a)
+    head = _bookkeeping(a, "alpha", "a line origin never takes")
+    _refusing_hook(origin, moves=False)
+    pushed = _origin_head(origin)
+    calls = _record_git(monkeypatch)
+    with pytest.raises(rs.RoadmapError) as raised:
+        rs.trunk_push(a, "main", "alpha")
+    assert str(raised.value).startswith("git push origin main:main failed: ")
+    assert "the trunk is frozen for the release" in str(raised.value), str(raised.value)
+    assert _pushes(origin) == ["push"], "one push, no retry"
+    assert "rebase" not in _verbs(calls), "nothing was rebased"
+    assert git(a, "rev-parse", "HEAD") == head and git(a, "rev-list", "--count", "origin/main..main") == "1"
+    assert _origin_head(origin) == pushed
+    _no_rebase_left(a)
+
+
+# --------------------------------------------------------------------------
+# the CLAUDE.md section: one line per roadmap
+# --------------------------------------------------------------------------
+
+OTHER_TEXT = "# Project\n\nSome rules.\n\n## Other\n- keep me\n"
+
+
+def _section_bullets(text: str) -> list[str]:
+    span = rs.rules_find(text)
+    assert span is not None
+    return [line for line in text.splitlines()[span[0]:span[1]] if line.startswith("- ")]
+
+
+def _roadmap_lines(text: str) -> list[str]:
+    return [line for line in _section_bullets(text) if line.startswith("- Roadmap ")]
+
+
+def _two_lines() -> str:
+    """The section after alpha's install, then beta's."""
+    return rs.rules_install(rs.rules_install(OTHER_TEXT, "alpha", "/a"), "beta", "/b")
+
+
+def test_install_beside_another_roadmaps_line_keeps_it() -> None:
+    two = _two_lines()
+    assert _roadmap_lines(two) == [
+        "- Roadmap beta: state in docs/roadmap/beta.md; home is /b.",
+        "- Roadmap alpha: state in docs/roadmap/alpha.md; home is /a.",
+    ], "the other roadmap's line is kept, after this one's own"
+    bullets = _section_bullets(two)
+    assert bullets[bullets.index("- Roadmap beta: state in docs/roadmap/beta.md; home is /b.") + 1].startswith("- Roadmap alpha")
+    assert bullets[-1] == rs.TEAM_RULE_LINE
+    assert two.count("## Roadmap sessions") == 1 and len([b for b in bullets if "(permanent)" in b]) == 3
+    assert two.startswith(OTHER_TEXT + "\n") and two.endswith("\n")
+    assert sorted(set(bullets)) == sorted(bullets), "no line twice"
+
+
+def test_install_twice_is_stable_and_replaces_only_its_own_line() -> None:
+    two = _two_lines()
+    assert rs.rules_install(two, "beta", "/b") == two
+    moved = rs.rules_install(two, "beta", "/b2")
+    assert _roadmap_lines(moved) == [
+        "- Roadmap beta: state in docs/roadmap/beta.md; home is /b2.",
+        "- Roadmap alpha: state in docs/roadmap/alpha.md; home is /a.",
+    ]
+    assert moved.replace("home is /b2.", "home is /b.") == two, "only its own line changed"
+    again = rs.rules_install(two, "alpha", "/a")  # the first roadmap installs again: both lines stay
+    assert sorted(_roadmap_lines(again)) == sorted(_roadmap_lines(two))
+    assert sorted(_section_bullets(again)) == sorted(_section_bullets(two))
+    assert rs.rules_install(again, "alpha", "/a") == again
+
+
+@needs_git
+def test_retire_with_another_roadmap_open_removes_one_line_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    two = _two_lines()
+    assert rs.rules_retire(two, "beta") == rs.rules_install(OTHER_TEXT, "alpha", "/a"), (
+        "beta's line goes, and the team line with it; nothing else changes")
+    three = rs.rules_install(two, "gamma", "/c")
+    left = rs.rules_retire(three, "beta")
+    assert left.splitlines() == [line for line in three.splitlines() if not line.startswith("- Roadmap beta:")]
+    assert rs.TEAM_RULE_LINE in left, "two roadmap lines are left"
+    # through the command line: `rules retire` removes only the line of the roadmap it runs for
+    monkeypatch.setenv("ROADMAP_NO_GH", "1")
+    monkeypatch.setenv("ROADMAP_NO_FETCH", "1")
+    home = make_repo(tmp_path)
+    make_state(home)
+    claude_md = home / "CLAUDE.md"
+    claude_md.write_bytes(rs.rules_install(OTHER_TEXT, "other", "/elsewhere").encode("utf-8"))
+    assert run_cli(home, "rules", "install").returncode == 0
+    installed = claude_md.read_text(encoding="utf-8")
+    assert len(_roadmap_lines(installed)) == 2 and rs.TEAM_RULE_LINE in installed
+    out = run_cli(home, "rules", "retire")
+    assert out.returncode == 0, out.stdout + out.stderr
+    retired = claude_md.read_text(encoding="utf-8")
+    assert retired == rs.rules_install(OTHER_TEXT, "other", "/elsewhere")
+    assert "Roadmap demo:" not in retired and "- Roadmap other: state in docs/roadmap/other.md; home is /elsewhere." in retired
+
+
+def test_retire_of_the_last_roadmap_leaves_the_permanent_lines() -> None:
+    one = rs.rules_install(OTHER_TEXT, "alpha", "/a")
+    today = rs.rules_retire(one)  # slug None: today's behaviour
+    assert rs.rules_retire(one, "alpha") == today
+    assert _section_bullets(today) == [line for line in _section_bullets(one) if "(permanent)" in line]
+    assert rs.rules_retire(rs.rules_retire(_two_lines(), "beta"), "alpha") == today
+    assert rs.rules_retire("# none\n", "alpha") == "# none\n"
+
+
+def test_check_ignores_another_roadmaps_line() -> None:
+    clean = {"present": True, "permanent_ok": True, "missing": [], "extra": [], "drift": []}
+    two = _two_lines()
+    assert rs.rules_check(two, "alpha", "/a") == clean
+    assert rs.rules_check(two, "beta", "/b") == clean
+    assert rs.rules_check(rs.rules_install(two, "gamma", "/c"), "alpha", "/a") == clean
+    moved = two.replace("home is /a.", "home is /old.")  # its own line still drifts
+    report = rs.rules_check(moved, "alpha", "/a")
+    assert report["missing"] == ["- Roadmap alpha: state in docs/roadmap/alpha.md; home is /a."]
+    assert report["extra"] == ["- Roadmap alpha: state in docs/roadmap/alpha.md; home is /old."]
+    assert rs.rules_check(moved, "beta", "/b") == clean, "another roadmap's line is not beta's drift"
+
+
+def test_the_team_line_is_there_with_two_roadmaps_and_gone_with_one() -> None:
+    one = rs.rules_install(OTHER_TEXT, "alpha", "/a")
+    assert rs.TEAM_RULE_LINE not in one
+    two = _two_lines()
+    assert two.count(rs.TEAM_RULE_LINE) == 1 and _section_bullets(two)[-1] == rs.TEAM_RULE_LINE
+    three = rs.rules_install(two, "gamma", "/c")
+    assert three.count(rs.TEAM_RULE_LINE) == 1 and _section_bullets(three)[-1] == rs.TEAM_RULE_LINE
+    assert rs.rules_retire(three, "gamma").count(rs.TEAM_RULE_LINE) == 1
+    assert rs.TEAM_RULE_LINE not in rs.rules_retire(two, "alpha")
+    assert rs.TEAM_RULE_LINE not in rs.rules_retire(two, "beta")
+
+
+def test_one_roadmap_alone_installs_and_retires_byte_for_byte_as_before(tmp_path: Path) -> None:
+    """Against the before fixtures, written from the code at 53dd92a: line ends made `\n` on both sides."""
+    home = tmp_path.resolve().as_posix()
+
+    def before(name: str) -> str:
+        return (SOLO_BEFORE / name).read_bytes().decode("utf-8").replace("\r\n", "\n")
+
+    def now(text: str) -> str:
+        return text.replace("\r\n", "\n").replace(home, "$HOME")
+
+    empty = rs.rules_install("", "alpha", home)
+    existing = rs.rules_install(OTHER_TEXT, "alpha", home)
+    assert now(empty) == before("claude_md_install_empty.md")
+    assert now(existing) == before("claude_md_install_existing.md")
+    assert now(rs.rules_install(existing, "alpha", home)) == before("claude_md_install_twice.md")
+    assert now(rs.rules_retire(empty, "alpha")) == now(rs.rules_retire(empty)) == before("claude_md_retire_empty.md")
+    assert now(rs.rules_retire(existing, "alpha")) == now(rs.rules_retire(existing)) == before("claude_md_retire_existing.md")
+    assert rs.rules_check(empty, "alpha", home) == json.loads(before("rules_check_clean.json"))
+    assert rs.rules_check(existing, "alpha", home) == json.loads(before("rules_check_clean.json"))
+
+
+@needs_git
+def test_a_replay_refuses_while_a_change_is_staged_and_touches_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    origin, a, b = _two_roadmaps(tmp_path, monkeypatch, {"notes.txt": "notes\n"})
+    as_installation(monkeypatch, "ana-pc")
+    _bookkeeping(a, "alpha", "Ana's line")
+    rs.trunk_push(a, "main", "alpha")
+    pushed = _origin_head(origin)
+    as_installation(monkeypatch, "ben-pc")
+    _bookkeeping(b, "beta", "Ben's line")
+    _lf(b, "notes.txt", "Ben's staged note\n", append=True)
+    git(b, "add", "notes.txt")
+    facts = _checkout_facts(b)
+    cached = git(b, "diff", "--cached")
+    with pytest.raises(rs.RoadmapError) as raised:
+        rs.trunk_push(b, "main", "beta")
+    assert str(raised.value) == "cannot replay onto origin/main: notes.txt are staged: commit or unstage them"
+    assert _checkout_facts(b) == facts and git(b, "diff", "--cached") == cached, "index and tree as before"
+    assert (b / "notes.txt").read_text(encoding="utf-8") == "notes\nBen's staged note\n"
+    assert _origin_head(origin) == pushed
+    _no_rebase_left(b)
+    git(b, "restore", "--staged", "notes.txt")
+    assert rs.trunk_push(b, "main", "beta") == {"pushed": True, "replayed": 1, "recompile": False}
+    assert (b / "notes.txt").read_text(encoding="utf-8") == "notes\nBen's staged note\n"
+    assert git(b, "diff", "--name-only") == "notes.txt" and git(b, "diff", "--cached", "--name-only") == ""
+    assert _origin_file(origin, "notes.txt") == "notes\n" and _origin_head(origin) == git(b, "rev-parse", "HEAD")
+    _no_rebase_left(b)
+
+
+@needs_git
+def test_the_trunk_push_asks_git_for_english_messages(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    origin, a, _b = make_team(tmp_path)
+    as_installation(monkeypatch, "ana-pc")
+    _team_roadmap(a)
+    head = _bookkeeping(a, "alpha", "a bookkeeping line")
+    hook = a / ".git" / "hooks" / "pre-push"
+    hook.write_bytes(b"#!/bin/sh\nenv > push-env.txt\n")  # a real hook: the environment git ran the push with
+    hook.chmod(0o755)
+    names = ("LC_ALL", "LANGUAGE")
+    monkeypatch.setitem(os.environ, names[0], "fr_FR.UTF-8")  # a person whose git speaks French
+    monkeypatch.setitem(os.environ, names[1], "fr")
+    assert rs.trunk_push(a, "main", "alpha") == {"pushed": True, "replayed": 0, "recompile": False}
+    lines = (a / "push-env.txt").read_text(encoding="utf-8", errors="replace").splitlines()
+    pushed_with = dict(line.partition("=")[::2] for line in lines if "=" in line)
+    assert [pushed_with.get(name) for name in names] == ["C", "C"], "git's messages pinned to English"
+    assert [os.environ[name] for name in names] == ["fr_FR.UTF-8", "fr"], "the process's own environment is unchanged"
+    assert _origin_head(origin) == head
+
+
+# --------------------------------------------------------------------------
+# takeover: another installation becomes a roadmap's owner
+# --------------------------------------------------------------------------
+
+MACHINE_VALUES = {"integration-worktree": "/old/integration", "setup-env-source": "/old/.env",
+                  "board-url": "http://127.0.0.1:4100", "board-pid": "4242"}
+
+
+def _anas_running_alpha(monkeypatch: pytest.MonkeyPatch, a: Path, b: Path) -> rs.State:
+    """`_anas_roadmap_in_bens_clone`, then Ana's machine values written into alpha (a slice worktree, port and lead
+    id, the header's machine keys) and pushed, her marker and registry entry written; Ben pulls. Ends as Ben."""
+    _anas_roadmap_in_bens_clone(monkeypatch, a, b)
+    as_installation(monkeypatch, "ana-pc")
+    state = rs.load_state(a, "alpha")
+    state.header.update(MACHINE_VALUES)
+    rs.apply_set(state, "slice", "api", ["worktree=/old/worktrees/a/api", "port=4101", "lead-id=lead-api",
+                                         "branch=feature/api", "pr=https://example.invalid/pull/11"])
+    rs.apply_set(state, "slice", "ui", [f"blocked={rs.PAUSE_SLOT_TEXT}"])  # waits for a lead of Ana's machine
+    rs.apply_set(state, "slice", "docs", ["blocked=the design is not agreed"])  # a person's block
+    rs.save_state(state)
+    rs.track_roadmap(state, a)
+    _push_state(a, "alpha")
+    as_installation(monkeypatch, "ben-pc")
+    git(b, "pull", "-q", "--ff-only", "origin", "main")
+    return state
+
+
+def _bens_takeover(b: Path, created_home: bool = False) -> dict[str, Any]:
+    """As the installation now set: `takeover alpha` in b, then the skill's commit."""
+    payload = rs.takeover(b, "alpha", created_home)
+    git(b, "add", rs.STATE_DIR)
+    git(b, "commit", "-q", "-m", "Update roadmap alpha")
+    return payload
+
+
+def _file_log_lines(path: Path) -> list[str]:
+    text = path.read_text(encoding="utf-8")
+    return [line for line in text[text.index("## Log"):].splitlines()[1:] if line.strip()]
+
+
+@needs_git
+def test_takeover_moves_the_owner_and_empties_the_old_machines_values(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _origin, a, b = make_team(tmp_path)
+    _anas_running_alpha(monkeypatch, a, b)
+    out = run_cli(b, "takeover", "alpha")
+    assert out.returncode == 0, out.stdout + out.stderr
+    posix = b.resolve().as_posix()
+    assert json.loads(out.stdout) == {"slug": "alpha", "from": "Ana", "status": "setup", "home": posix}
+    state = rs.load_state(b, "alpha")
+    assert state.header["owner"] == "ben-pc Ben" and rs.owner_of(state) == ("ben-pc", "Ben")
+    assert state.header["home"] == posix and state.header["home-created"] == "no"
+    assert [state.header[key] for key in rs.MACHINE_HEADER_KEYS] == ["", "", "", ""]
+    assert rs.MACHINE_HEADER_KEYS == tuple(MACHINE_VALUES)
+    assert rs.MACHINE_SLICE_COLUMNS == ("worktree", "port", "lead-id")
+    for row in state.slices:
+        assert (row["worktree"], row["port"], row["lead-id"]) == ("", "", ""), row["id"]
+    api = rs.slice_row(state, "api")
+    assert (api["branch"], api["pr"]) == ("feature/api", "https://example.invalid/pull/11"), "what origin holds stays"
+    assert rs.slice_row(state, "ui")["blocked"] == "", "a pause for a lead of the old machine is dropped"
+    assert rs.slice_row(state, "docs")["blocked"] == "the design is not agreed", "a person's block stays"
+    assert _file_log_lines(b / rs.STATE_DIR / "alpha.md")[-1].endswith(" takeover: from ana-pc to ben-pc")
+    assert rs.is_mine(state, b)
+
+
+@needs_git
+def test_takeover_writes_bs_marker_and_registry_entry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _origin, a, b = make_team(tmp_path)
+    _anas_running_alpha(monkeypatch, a, b)
+    assert rs.marker_read(b) is None and rs.registry_list() == []
+    out = run_cli(b, "takeover", "alpha", "--created-home")
+    assert out.returncode == 0, out.stdout + out.stderr
+    posix = b.resolve().as_posix()
+    assert rs.marker_read(b) == {"slug": "alpha", "status": "setup", "home": posix}
+    assert [(e["repo"], e["slug"], e["status"], e["home"]) for e in rs.registry_list()] == [("b", "alpha", "setup", posix)]
+    assert rs.load_state(b, "alpha").header["home-created"] == "yes"
+    found = rs.locate_roadmap(b)
+    assert found["slug"] == "alpha" and found["state_file"] == f"{posix}/{rs.STATE_DIR}/alpha.md"
+
+
+@needs_git
+def test_after_the_push_the_old_machine_is_refused_and_its_marker_cleared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ROADMAP_NO_GH", "1")
+    origin, a, b = make_team(tmp_path)
+    _anas_running_alpha(monkeypatch, a, b)
+    _bens_takeover(b)
+    assert rs.trunk_push(b, "main", "alpha") == {"pushed": True, "replayed": 0, "recompile": False}
+    taken = _origin_head(origin)
+    as_installation(monkeypatch, "ana-pc")
+    assert rs.marker_read(a) is not None and rs.locate_roadmap(a)["slug"] == "alpha", "not told before a fetch"
+    git(a, "fetch", "-q", "origin")
+    path = a / rs.STATE_DIR / "alpha.md"
+    written = path.read_bytes()
+    with pytest.raises(rs.RoadmapError) as raised:
+        rs.locate_roadmap(a)
+    assert str(raised.value) == rs.TAKEN_OVER.format(slug="alpha", label="Ben")
+    assert str(raised.value) == "roadmap alpha was taken over by Ben: this machine no longer runs it"
+    assert rs.marker_read(a) is None
+    assert not any(entry.get("slug") == "alpha" for entry in rs.registry_list()), "Ana's registry entry dropped"
+    with pytest.raises(rs.RoadmapError, match=f"^{rs.NO_ROADMAP}$"):
+        rs.locate_roadmap(a)
+    out = run_cli(a, "set", "header", "wave=2", "--slug", "alpha")
+    assert out.returncode == 1 and json.loads(out.stdout) == {"error": rs.TAKEN_OVER.format(slug="alpha", label="Ben")}
+    assert path.read_bytes() == written and _origin_head(origin) == taken
+
+
+@needs_git
+def test_the_old_machine_that_pulled_is_told_it_was_taken_over(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ROADMAP_NO_GH", "1")
+    origin, a, b = make_team(tmp_path)
+    _anas_running_alpha(monkeypatch, a, b)
+    _bens_takeover(b)
+    rs.trunk_push(b, "main", "alpha")
+    as_installation(monkeypatch, "ana-pc")
+    git(a, "pull", "-q", "--ff-only", "origin", "main")  # `trunk sync`'s fast-forward: origin and a agree again
+    assert rs.taken_over(a, "main", "alpha") is None
+    expected = {"error": rs.TAKEN_OVER.format(slug="alpha", label="Ben")}
+    out = run_cli(a, "trunk", "push")
+    assert out.returncode == 1 and json.loads(out.stdout) == expected, out.stdout
+    with pytest.raises(rs.RoadmapError) as raised:
+        rs.locate_roadmap(a)
+    assert str(raised.value) == expected["error"] and rs.marker_read(a) is None
+    with pytest.raises(rs.RoadmapError, match=f"^{rs.NO_ROADMAP}$"):
+        rs.locate_roadmap(a)
+    out = run_cli(a, "set", "header", "wave=2", "--slug", "alpha")
+    assert out.returncode == 1 and "roadmap alpha belongs to Ben" in out.stdout
+
+
+@needs_git
+def test_the_old_machines_next_trunk_push_stops_with_taken_over(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ROADMAP_NO_GH", "1")
+    origin, a, b = make_team(tmp_path)
+    _anas_running_alpha(monkeypatch, a, b)
+    _bens_takeover(b)
+    rs.trunk_push(b, "main", "alpha")
+    taken = _origin_head(origin)
+    expected = {"error": rs.TAKEN_OVER.format(slug="alpha", label="Ben")}
+    as_installation(monkeypatch, "ana-pc")
+    head = _bookkeeping(a, "alpha", "Ana still runs it")  # before any fetch: the push is what tells her
+    out = run_cli(a, "trunk", "push")
+    assert out.returncode == 1 and json.loads(out.stdout) == expected, out.stdout + out.stderr
+    assert _origin_head(origin) == taken and git(a, "rev-parse", "HEAD") == head
+    _no_rebase_left(a)
+    out = run_cli(a, "trunk", "push")  # once more, the refs now fetched: refused before any push
+    assert out.returncode == 1 and json.loads(out.stdout) == expected
+    path = a / rs.STATE_DIR / "alpha.md"
+    written = path.read_bytes()
+    out = run_cli(a, "set", "header", "wave=2", "--slug", "alpha")
+    assert out.returncode == 1 and json.loads(out.stdout) == expected
+    assert path.read_bytes() == written
+    assert _origin_head(origin) == taken and git(a, "rev-list", "--count", "origin/main..main") == "1"
+
+
+@needs_git
+def test_takeover_refuses_mine_released_spanning_and_a_second_open_roadmap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def refused(clone: Path, path: Path, message: str) -> None:
+        written = path.read_bytes()
+        out = run_cli(clone, "takeover", "alpha")
+        assert out.returncode == 1 and json.loads(out.stdout) == {"error": message}, out.stdout + out.stderr
+        assert path.read_bytes() == written
+        with pytest.raises(rs.RoadmapError, match=re.escape(message)):
+            rs.takeover(clone, "alpha", False)
+        assert path.read_bytes() == written
+
+    # already mine: Ana on her own clone
+    _origin, a, b = make_team(tmp_path / "mine")
+    _anas_roadmap_in_bens_clone(monkeypatch, a, b)
+    as_installation(monkeypatch, "ana-pc")
+    refused(a, a / rs.STATE_DIR / "alpha.md", "roadmap alpha is already yours: there is nothing to take over")
+    # released
+    _origin, a, b = make_team(tmp_path / "released")
+    _anas_roadmap_in_bens_clone(monkeypatch, a, b, status="released")
+    refused(b, b / rs.STATE_DIR / "alpha.md", "roadmap alpha is released: there is nothing to take over")
+    # spanning repositories: a Repos row
+    _origin, a, b = make_team(tmp_path / "spanning")
+    _anas_roadmap_in_bens_clone(monkeypatch, a, b)
+    as_installation(monkeypatch, "ana-pc")
+    state = rs.load_state(a, "alpha")
+    state.repos.append({key: "" for key in rs.REPO_COLUMNS} | {"name": "infra", "path": "/x/infra", "trunk": "main",
+                                                               "home": "/x/infra"})
+    rs.save_state(state)
+    _push_state(a, "alpha")
+    as_installation(monkeypatch, "ben-pc")
+    git(b, "pull", "-q", "--ff-only", "origin", "main")
+    refused(b, b / rs.STATE_DIR / "alpha.md", rs.TAKEOVER_SPANS.format(slug="alpha"))
+    assert rs.TAKEOVER_SPANS.format(slug="alpha") == "roadmap alpha spans repositories: takeover is not supported for it yet"
+    # a second open roadmap of Ben's here
+    _origin, a, b = make_team(tmp_path / "second")
+    _anas_roadmap_in_bens_clone(monkeypatch, a, b)
+    beta = rs.init_state("beta", b, {"slices": [{"id": "web", "title": "Web"}], "gates": []}, root=b)
+    beta.path = b / rs.STATE_DIR / "beta.md"
+    rs.save_state(beta)
+    rs.track_roadmap(beta, b)
+    refused(b, b / rs.STATE_DIR / "alpha.md",
+            "this installation already runs roadmap beta here: close it before you take over roadmap alpha")
+    assert rs.marker_read(b)["slug"] == "beta"
+
+
+@needs_git
+def test_takeover_refuses_a_missing_slug_and_a_file_of_a_newer_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _origin, a, b = make_team(tmp_path)
+    _anas_roadmap_in_bens_clone(monkeypatch, a, b)
+    before = git(b, "status", "--porcelain")
+    out = run_cli(b, "takeover", "gamma")
+    assert out.returncode == 1
+    assert json.loads(out.stdout) == {
+        "error": f"no roadmap gamma here: no file {rs.STATE_DIR}/gamma.md in {b.resolve().as_posix()}; pull the trunk first"}
+    assert not (b / rs.STATE_DIR / "gamma.md").exists() and git(b, "status", "--porcelain") == before
+    as_installation(monkeypatch, "ana-pc")
+    newer = a / rs.STATE_DIR / "alpha.md"  # as a newer version writes it: a header key this one does not know
+    newer.write_text(newer.read_text(encoding="utf-8").replace("status: setup\n", "status: setup\nfuture: x\n"),
+                     encoding="utf-8")
+    _push_state(a, "alpha")
+    as_installation(monkeypatch, "ben-pc")
+    git(b, "pull", "-q", "--ff-only", "origin", "main")
+    path = b / rs.STATE_DIR / "alpha.md"
+    written = path.read_bytes()
+    out = run_cli(b, "takeover", "alpha")
+    assert out.returncode == 1
+    assert json.loads(out.stdout) == {"error": "update the plugin: roadmap alpha was written by a newer version"}
+    assert path.read_bytes() == written and git(b, "status", "--porcelain") == ""
+    assert rs.marker_read(b) is None and rs.registry_list() == []
+
+
+@needs_git
+def test_two_takeovers_race_and_the_second_push_stops(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    origin, a, b = make_team(tmp_path)
+    c = tmp_path / "c"
+    subprocess.run(["git", "clone", "-q", "-c", "core.autocrlf=false", str(origin), str(c)], check=True, capture_output=True)
+    cara = "Cara"
+    git(c, "config", "user.name", cara)
+    git(c, "config", "user.email", f"{cara.lower()}@example.invalid")
+    _anas_running_alpha(monkeypatch, a, b)
+    as_installation(monkeypatch, "cara-pc")
+    git(c, "pull", "-q", "--ff-only", "origin", "main")
+    as_installation(monkeypatch, "ben-pc")
+    _bens_takeover(b)
+    as_installation(monkeypatch, "cara-pc")
+    assert rs.takeover(c, "alpha", False)["from"] == "Ana"  # Cara has not seen Ben's yet
+    git(c, "add", rs.STATE_DIR)
+    git(c, "commit", "-q", "-m", "Update roadmap alpha")
+    as_installation(monkeypatch, "ben-pc")
+    assert rs.trunk_push(b, "main", "alpha")["pushed"] is True
+    bens = _origin_head(origin)
+    as_installation(monkeypatch, "cara-pc")
+    head = git(c, "rev-parse", "HEAD")
+    with pytest.raises(rs.RoadmapError) as raised:
+        rs.trunk_push(c, "main", "alpha")
+    assert str(raised.value) == rs.TAKEN_OVER.format(slug="alpha", label="Ben")
+    assert _origin_head(origin) == bens and git(c, "rev-parse", "HEAD") == head
+    assert "owner: ben-pc Ben" in _origin_file(origin, "docs/roadmap/alpha.md")
+    _no_rebase_left(c)
+
+
+@needs_git
+def test_the_taker_is_not_told_it_was_taken_over(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ROADMAP_NO_GH", "1")
+    origin, a, b = make_team(tmp_path)
+    _anas_running_alpha(monkeypatch, a, b)
+    _bens_takeover(b)
+    found = rs.locate_roadmap(b)
+    assert found["slug"] == "alpha" and found["state_file"] == (b / rs.STATE_DIR / "alpha.md").resolve().as_posix()
+    assert rs.marker_read(b)["slug"] == "alpha"
+    as_installation(monkeypatch, "ana-pc")  # Ana's run writes one more bookkeeping line and pushes first
+    _bookkeeping(a, "alpha", "Ana's last line")
+    assert rs.trunk_push(a, "main", "alpha")["pushed"] is True
+    as_installation(monkeypatch, "ben-pc")
+    git(b, "fetch", "-q", "origin")
+    assert rs.taken_over(b, "main", "alpha") is None
+    assert rs.locate_roadmap(b)["slug"] == "alpha" and rs.marker_read(b)["slug"] == "alpha"
+    assert rs.trunk_push(b, "main", "alpha") == {"pushed": True, "replayed": 1, "recompile": False}
+    text = _origin_file(origin, "docs/roadmap/alpha.md")
+    assert "<<<<<<<" not in text and _no_marker_in(origin)
+    landed = rs.parse_state(text)  # the strict parser reads origin's copy
+    assert rs.owner_of(landed) == ("ben-pc", "Ben")
+    logged = rs._raw_log_lines(landed.sections["Log"])
+    assert logged[-2].endswith(" Ana's last line") and logged[-1].endswith(" takeover: from ana-pc to ben-pc")
+    assert (b / rs.STATE_DIR / "alpha.md").read_text(encoding="utf-8") == text
+    assert _origin_head(origin) == git(b, "rev-parse", "HEAD") and git(origin, "rev-list", "--merges", "main") == ""
+    assert rs.load_state(b, "alpha").header["home"] == b.resolve().as_posix()
+    _no_rebase_left(b)
+
+
+@needs_git
+def test_takeover_on_the_machine_that_holds_the_home_keeps_its_worktrees(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _origin, a, _b = make_team(tmp_path)
+    as_installation(monkeypatch, "ana-pc")
+    state = _team_roadmap(a)
+    wt = tmp_path / "worktrees" / "a" / "api"
+    rs.apply_set(state, "slice", "api", [f"worktree={wt.as_posix()}", "port=4101", "lead-id=lead-api"])
+    state.header.update(MACHINE_VALUES)
+    rs.save_state(state)
+    rs.track_roadmap(state, a)
+    before = rs.load_state(a, "alpha")
+    monkeypatch.setenv(rs.INSTALLATION_ENV, "ana-pc-again")  # the data folder was removed: a new id
+    with pytest.raises(rs.RoadmapError, match="roadmap alpha belongs to Ana"):
+        rs.load_state(a, "alpha")
+    payload = rs.takeover(a, "alpha", False)
+    assert payload == {"slug": "alpha", "from": "Ana", "status": "setup", "home": a.resolve().as_posix()}
+    after = rs.load_state(a, "alpha")
+    assert after.header["owner"] == "ana-pc-again Ana"
+    assert {k: v for k, v in after.header.items() if k != "owner"} == {k: v for k, v in before.header.items() if k != "owner"}
+    assert after.slices == before.slices
+    assert rs.slice_row(after, "api")["worktree"] == wt.as_posix()
+    assert _file_log_lines(a / rs.STATE_DIR / "alpha.md")[-1].endswith(" takeover: from ana-pc to ana-pc-again")
+    assert rs.marker_read(a)["slug"] == "alpha"
+
+
+@needs_git
+def test_a_running_roadmap_taken_over_goes_on_from_the_pushed_branch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ROADMAP_NO_FETCH", "1")
+    monkeypatch.setattr(rs, "WORKTREES_DIR", tmp_path / "worktrees")
+    origin, a, b = make_team(tmp_path)
+    as_installation(monkeypatch, "ana-pc")
+    state = rs.init_state("alpha", a, TRIAGE, root=a)
+    state.path = a / rs.STATE_DIR / "alpha.md"
+    (a / "docs" / "plans").mkdir(parents=True)
+    (a / "docs" / "plans" / "api.md").write_text(HANDOFF, encoding="utf-8")
+    rs.apply_set(state, "slice", "api", ["plan=docs/plans/api.md"])
+    rs.gate_row(state, "keys")["ticked"] = "yes"
+    state.header["status"] = "running"
+    rs.save_state(state)
+    rs.track_roadmap(state, a)
+    git(a, "add", "docs")
+    git(a, "commit", "-q", "-m", "Update roadmap alpha")
+    git(a, "push", "-q", "origin", "main")
+    base = git(a, "rev-parse", "HEAD")
+    # Ana's run dispatched api: its lead built one commit, pushed it and opened the pull request
+    anas_wt = tmp_path / "worktrees" / "a" / "api"
+    rs.apply_set(state, "slice", "api", [f"worktree={anas_wt.as_posix()}", "branch=feature/api", "port=4101",
+                                         f"base-sha={base}", "started=2026-12-12T10:00", "lead-id=lead-api",
+                                         "pr=https://example.invalid/pull/11"])
+    rs.save_state(state)
+    git(a, "worktree", "add", "-q", str(anas_wt), "-b", "feature/api", base)
+    _lf(anas_wt, "api.txt", "api\n")
+    git(anas_wt, "add", "api.txt")
+    git(anas_wt, "commit", "-q", "-m", "Add the api")
+    git(anas_wt, "push", "-q", "-u", "origin", "feature/api")
+    pushed = git(anas_wt, "rev-parse", "HEAD")
+    _push_state(a, "alpha")
+    # Ben takes it over from his clone
+    as_installation(monkeypatch, "ben-pc")
+    git(b, "pull", "-q", "--ff-only")  # as the skill pulls: every branch of origin fetched, feature/api too
+    _bens_takeover(b)
+    assert rs.trunk_push(b, "main", "alpha")["pushed"] is True
+    _fake_gh(monkeypatch, [_pr_record(11, "OPEN", pushed)])
+    payload = rs.gather_status(b, None, None, use_gh=True)
+    api = next(item for item in payload["slices"] if item["id"] == "api")
+    assert api["status"] == "pr-open" and api["flags"] == [], "neither merged nor lost: the merge step takes it"
+    mine = rs.load_state(b, "alpha")
+    assert rs.next_dispatch(mine, payload, b)["dispatch"] == [], "no second lead beside an open pull request"
+    assert rs.slice_row(mine, "api")["pr"] == "https://example.invalid/pull/11"
+    # the lead had pushed but its pull request is not open (gh lists none): the slice is dispatched again,
+    # and its worktree comes from the pushed branch, never from a new one at base-sha
+    _fake_gh(monkeypatch, [])
+    payload = rs.gather_status(b, None, None, use_gh=True)
+    assert next(item for item in payload["slices"] if item["id"] == "api")["status"] == "planned"
+    entry = rs.next_dispatch(mine, payload, b)["dispatch"][0]
+    worktree = tmp_path / "worktrees" / "b" / "api"
+    assert (entry["id"], entry["existing"], entry["branch"]) == ("api", "branch", "feature/api")
+    assert entry["worktree"] == worktree.as_posix() and entry["base_sha"] == base
+    # the run's steps for `existing: branch` (run-dispatch §6): reserve, commit, then `git worktree add "<worktree>" <branch>`
+    out = run_cli(b, "set", "slice", "api", f"worktree={entry['worktree']}", f"branch={entry['branch']}",
+                  f"port={entry['port']}", f"base-sha={entry['base_sha']}", "started=2026-12-12T11:00")
+    assert out.returncode == 0, out.stdout + out.stderr
+    git(b, "worktree", "add", "-q", entry["worktree"], entry["branch"])
+    assert git(worktree, "rev-parse", "HEAD") == pushed == git(b, "rev-parse", "origin/feature/api")
+    assert git(worktree, "rev-parse", "--abbrev-ref", "@{upstream}") == "origin/feature/api"
+    assert (worktree / "api.txt").read_text(encoding="utf-8") == "api\n"
+    assert rs.slice_row(rs.load_state(b, "alpha"), "api")["pr"] == "https://example.invalid/pull/11"
+    _fake_gh(monkeypatch, [_pr_record(11, "OPEN", pushed)])
+    assert rs.pr_check(rs.load_state(b, "alpha"), b, "api", "main")["number"] == 11, "the same pull request"
+
+
+def _two_clones_of_alphas_owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, Path]:
+    """`make_team`, with Ana's roadmap `alpha` pushed from a and pulled into b, both clones run as Ana: two
+    machines that write the same roadmap's file. Ends as Ana."""
+    origin, a, b = make_team(tmp_path)
+    as_installation(monkeypatch, "ana-pc")
+    _team_roadmap(a)
+    git(b, "pull", "-q", "--ff-only", "origin", "main")
+    return origin, a, b
+
+
+def _edit_alpha(clone: Path, line: str, kind: str, ident: str, pair: str) -> str:
+    """One `set` and one Log line in `clone`'s alpha, committed as a bookkeeping commit; its sha."""
+    state = rs.load_state(clone, "alpha")
+    rs.apply_set(state, kind, ident, [pair])
+    rs.append_log(state, line)
+    rs.save_state(state)
+    git(clone, "add", rs.STATE_DIR)
+    git(clone, "commit", "-q", "-m", "Update roadmap alpha")
+    return git(clone, "rev-parse", "HEAD")
+
+
+@needs_git
+def test_a_replay_merges_the_log_of_my_own_state_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    origin, a, b = _two_clones_of_alphas_owner(tmp_path, monkeypatch)
+    pushed = _edit_alpha(a, "from a", "header", "-", "concurrency=3")
+    assert rs.trunk_push(a, "main", "alpha")["pushed"] is True
+    _edit_alpha(b, "from b", "slice", "docs", "size=L")
+    assert rs.trunk_push(b, "main", "alpha") == {"pushed": True, "replayed": 1, "recompile": False}
+    text = _origin_file(origin, "docs/roadmap/alpha.md")
+    assert "<<<<<<<" not in text and _no_marker_in(origin)
+    landed = rs.parse_state(text)
+    assert landed.header["concurrency"] == "3" and rs.slice_row(landed, "docs")["size"] == "L", "both sides' changes"
+    logged = rs._raw_log_lines(landed.sections["Log"])
+    assert [line.split(" ", 3)[-1] for line in logged[-2:]] == ["from a", "from b"], "origin's line first"
+    assert len(logged) == 3 and logged[0].endswith(" setup: 3 slices, 2 gates")
+    assert git(b, "rev-parse", "HEAD~1") == pushed and _origin_head(origin) == git(b, "rev-parse", "HEAD")
+    assert git(origin, "rev-list", "--merges", "main") == ""
+    assert (b / rs.STATE_DIR / "alpha.md").read_text(encoding="utf-8") == text
+    _no_rebase_left(b)
+
+
+@needs_git
+def test_a_replay_stops_on_a_conflict_above_the_log_of_my_own_state_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    origin, a, b = _two_clones_of_alphas_owner(tmp_path, monkeypatch)
+    _edit_alpha(a, "from a", "slice", "api", "size=S")
+    assert rs.trunk_push(a, "main", "alpha")["pushed"] is True
+    pushed = _origin_head(origin)
+    _edit_alpha(b, "from b", "slice", "api", "size=L")  # the same slice row
+    facts = _checkout_facts(b)
+    written = (b / rs.STATE_DIR / "alpha.md").read_bytes()
+    with pytest.raises(rs.RoadmapError) as raised:
+        rs.trunk_push(b, "main", "alpha")
+    assert str(raised.value) == "cannot replay onto origin/main: conflict in docs/roadmap/alpha.md"
+    assert _checkout_facts(b) == facts and (b / rs.STATE_DIR / "alpha.md").read_bytes() == written
+    assert _origin_head(origin) == pushed
+    _no_rebase_left(b)
+
+
+# --------------------------------------------------------------------------
+# /roadmap:done's closing commit goes out with `trunk push`, the roadmap already `released`
+# --------------------------------------------------------------------------
+
+def _close_and_push(a: Path, origin: Path) -> None:
+    """The done skill's close in `a`, through the command line: status released (step 3), the instruction file
+    deleted (step 4), then step 5's closing commit and its `trunk push`; the push lands."""
+    assert run_cli(a, "set", "header", "-", "status=released").returncode == 0
+    deleted = run_cli(a, "you", "delete")
+    assert deleted.returncode == 0, deleted.stdout + deleted.stderr
+    assert git(a, "status", "--porcelain", "docs/roadmap") != "", "the close changed the state file"
+    git(a, "add", "-A", "docs/roadmap")
+    git(a, "commit", "-q", "-m", "Close roadmap alpha")
+    out = run_cli(a, "trunk", "push")
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert json.loads(out.stdout) == {"pushed": True, "replayed": 0, "recompile": False}
+    assert _origin_head(origin) == git(a, "rev-parse", "HEAD")
+    assert git(origin, "log", "-1", "--format=%s", "main") == "Close roadmap alpha"
+    assert "status: released" in _origin_file(origin, "docs/roadmap/alpha.md")
+    assert not (a / rs.STATE_DIR / "alpha.you.md").exists()
+
+
+@needs_git
+def test_trunk_push_pushes_the_closing_commit_of_a_released_roadmap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ROADMAP_NO_GH", "1")
+    origin, a, _b = make_team(tmp_path)
+    as_installation(monkeypatch, "ana-pc")
+    triage = tmp_path / "triage.json"
+    triage.write_text(json.dumps(TRIAGE), encoding="utf-8")
+    out = run_cli(a, "init", "alpha", "--home", str(a), "--from", str(triage))
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert (a / rs.STATE_DIR / "alpha.you.md").is_file()
+    git(a, "add", "docs/roadmap")
+    git(a, "commit", "-q", "-m", "Update roadmap alpha")
+    out = run_cli(a, "trunk", "push")
+    assert out.returncode == 0 and json.loads(out.stdout)["pushed"] is True, out.stdout + out.stderr
+    assert rs.marker_read(a) is not None, "the marker stays set until done's last step"
+    _close_and_push(a, origin)
+    assert rs.marker_read(a) is not None
+
+
+@needs_git
+def test_trunk_push_pushes_the_closing_commit_of_a_roadmap_from_before_the_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ROADMAP_NO_GH", "1")
+    origin, a, _b = make_team(tmp_path)
+    as_installation(monkeypatch, "ana-pc")
+    state = make_old_state(a, "alpha")
+    rs.marker_write(state, a)
+    (a / rs.STATE_DIR / "alpha.you.md").write_text("# For you\n", encoding="utf-8")
+    assert "owner:" not in (a / rs.STATE_DIR / "alpha.md").read_text(encoding="utf-8")
+    git(a, "add", "docs/roadmap")
+    git(a, "commit", "-q", "-m", "Update roadmap alpha")
+    out = run_cli(a, "trunk", "push")
+    assert out.returncode == 0 and json.loads(out.stdout)["pushed"] is True, out.stdout + out.stderr
+    _close_and_push(a, origin)
+    assert "owner:" not in _origin_file(origin, "docs/roadmap/alpha.md"), "never stamped"
+
+
+@needs_git
+def test_a_takeover_that_lost_to_the_old_machines_row_change_is_redone_on_origin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The takeover skill's undo-and-retry (§4): Ben's takeover commit loses to Ana's last bookkeeping commit, which
+    changed the same slice row; his `trunk push` stops on the conflict and touches nothing. The skill's commands
+    then undo his commit, pull, take over again on top of origin, commit and push: it lands."""
+    monkeypatch.setenv("ROADMAP_NO_GH", "1")
+    origin, a, b = make_team(tmp_path)
+    _anas_running_alpha(monkeypatch, a, b)  # api's row holds Ana's worktree, port and lead id
+    git(b, "branch", "-q", "--set-upstream-to=origin/main", "main")  # as in any clone of a pushed trunk
+    out = run_cli(b, "takeover", "alpha")
+    assert out.returncode == 0, out.stdout + out.stderr
+    git(b, "add", "docs/roadmap")
+    git(b, "commit", "-q", "-m", "Update roadmap alpha")
+    as_installation(monkeypatch, "ana-pc")  # Ana's run writes alpha once more, after Ben's pull
+    _edit_alpha(a, "Ana's last line", "slice", "api", "pr=https://example.invalid/pull/12")
+    assert rs.trunk_push(a, "main", "alpha")["pushed"] is True
+    anas = _origin_head(origin)
+    as_installation(monkeypatch, "ben-pc")
+    facts = _checkout_facts(b)
+    out = run_cli(b, "trunk", "push")
+    assert out.returncode == 1
+    assert json.loads(out.stdout) == {"error": "cannot replay onto origin/main: conflict in docs/roadmap/alpha.md"}
+    assert _checkout_facts(b) == facts and _origin_head(origin) == anas
+    _no_rebase_left(b)
+    # the skill's undo: only when HEAD is the takeover commit just made, the one commit origin lacks
+    assert git(b, "log", "-1", "--format=%s") == "Update roadmap alpha"
+    assert git(b, "rev-list", "--count", "origin/main..HEAD") == "1"
+    git(b, "reset", "-q", "--keep", "HEAD~1")
+    git(b, "pull", "-q", "--ff-only")
+    assert git(b, "rev-parse", "HEAD") == anas
+    out = run_cli(b, "takeover", "alpha")
+    assert out.returncode == 0, out.stdout + out.stderr
+    git(b, "add", "docs/roadmap")
+    git(b, "commit", "-q", "-m", "Update roadmap alpha")
+    out = run_cli(b, "trunk", "push")
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert json.loads(out.stdout) == {"pushed": True, "replayed": 0, "recompile": False}
+    assert _origin_head(origin) == git(b, "rev-parse", "HEAD")
+    text = _origin_file(origin, "docs/roadmap/alpha.md")
+    landed = rs.parse_state(text)
+    assert rs.owner_of(landed) == ("ben-pc", "Ben")
+    api = rs.slice_row(landed, "api")
+    assert api["pr"] == "https://example.invalid/pull/12" and api["branch"] == "feature/api", "Ana's row change kept"
+    assert (api["worktree"], api["port"], api["lead-id"]) == ("", "", ""), "the takeover empties Ana's machine values"
+    logged = rs._raw_log_lines(landed.sections["Log"])
+    assert any(line.endswith(" Ana's last line") for line in logged)
+    assert logged[-1].endswith(" takeover: from ana-pc to ben-pc")
+    assert sum("takeover:" in line for line in logged) == 1
+    assert rs.marker_read(b) == {"slug": "alpha", "status": "setup", "home": b.resolve().as_posix()}
+    assert [(e["slug"], e["home"]) for e in rs.registry_list()] == [("alpha", b.resolve().as_posix())]
+    assert git(origin, "rev-list", "--merges", "main") == ""
+    _no_rebase_left(b)
+
+
+@needs_git
+def test_takeover_refuses_off_the_trunk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A takeover from a checkout on another branch would commit there and `trunk push` would send nothing: refused,
+    nothing written; a detached HEAD is named as such. Back on the trunk it goes through."""
+    _origin, a, b = make_team(tmp_path)
+    _anas_roadmap_in_bens_clone(monkeypatch, a, b)
+    path = b / rs.STATE_DIR / "alpha.md"
+    written = path.read_bytes()
+    git(b, "checkout", "-q", "-b", "feature/x")
+    out = run_cli(b, "takeover", "alpha")
+    assert out.returncode == 1
+    assert json.loads(out.stdout) == {"error": "takeover runs on the trunk main: this checkout is on feature/x"}
+    assert path.read_bytes() == written and git(b, "status", "--porcelain") == ""
+    git(b, "checkout", "-q", "--detach", "main")
+    with pytest.raises(rs.RoadmapError) as raised:
+        rs.takeover(b, "alpha", False)
+    assert str(raised.value) == "takeover runs on the trunk main: this checkout is on a detached HEAD"
+    assert path.read_bytes() == written
+    assert rs.marker_read(b) is None and rs.registry_list() == []
+    git(b, "checkout", "-q", "main")
+    out = run_cli(b, "takeover", "alpha")
+    assert out.returncode == 0, out.stdout + out.stderr
+
+
+@needs_git
+def test_takeover_switches_the_standing_go_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A `/roadmap:go` Ana gave for her own run does not carry over to Ben's: the takeover writes `go: off` before
+    its own Log line, which stays last. With the go off already, it writes no extra line."""
+    for case, go in (("on", True), ("off", False)):
+        _origin, a, b = make_team(tmp_path / case)
+        _anas_roadmap_in_bens_clone(monkeypatch, a, b)
+        if go:
+            as_installation(monkeypatch, "ana-pc")
+            state = rs.load_state(a, "alpha")
+            rs.go_on(state)
+            rs.save_state(state)
+            assert rs.standing_go(state)["on"] is True
+            _push_state(a, "alpha")
+            as_installation(monkeypatch, "ben-pc")
+            git(b, "pull", "-q", "--ff-only", "origin", "main")
+        before = _file_log_lines(b / rs.STATE_DIR / "alpha.md")
+        out = run_cli(b, "takeover", "alpha")
+        assert out.returncode == 0, out.stdout + out.stderr
+        state = rs.load_state(b, "alpha")
+        assert rs.standing_go(state)["on"] is False
+        after = _file_log_lines(b / rs.STATE_DIR / "alpha.md")
+        added = [line.split(" ", 3)[-1] for line in after[len(before):]]
+        assert added == (["go: off", "takeover: from ana-pc to ben-pc"] if go else ["takeover: from ana-pc to ben-pc"])

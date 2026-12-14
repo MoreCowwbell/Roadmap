@@ -106,3 +106,26 @@ def test_claude_md_section_is_neutral() -> None:
     owner = json.loads((REPO / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))["owner"]["name"]
     assert owner not in text, "no author name in a section written into the user's repository"
     assert not re.search(r"[\w.+-]+@[\w-]+\.[\w.-]+", text), "no email address"
+
+
+def test_the_team_rule_line_follows_the_wording_rules() -> None:
+    """The line the section ends with while two or more roadmaps are open is shipped text: plain words,
+    short sentences, no question, one bullet line, and the one command it names is a real skill."""
+    import sys
+
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import roadmap_state as rs
+
+    line = rs.TEAM_RULE_LINE
+    assert line.startswith("- ") and "\n" not in line and "(permanent)" not in line
+    assert "?" not in line, "a rule asks nothing (wording rule 4)"
+    sentences = [s for s in re.split(r"(?<=[.;])\s+", line[2:]) if s]
+    assert all(len(s.split()) <= 15 for s in sentences), sentences
+    commands = re.findall(r"`(/[a-z]+:[a-z-]+)`", line)
+    assert commands == ["/roadmap:next"]
+    assert all((ROOT / "skills" / command.split(":")[1]).is_dir() for command in commands)
+    assert line.isascii() and "—" not in line
+    assert rs.ROADMAP_LINE_RE.match("- " + "Roadmap alpha: state in docs/roadmap/alpha.md; home is /h.")
+    assert not rs.ROADMAP_LINE_RE.match(line), "the team line is never read as a roadmap's line"
+    template = (REFERENCES / "claude-md-section.md").read_text(encoding="utf-8")
+    assert line not in template, "the template stays one roadmap's section"

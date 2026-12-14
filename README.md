@@ -56,6 +56,7 @@ Lost, or back after a crash, a closed terminal or tokens that ran out? Type `/ro
 - The superpowers plugin. `/roadmap:install` installs it for you when you say yes.
 - Codex, if you like. It is optional and needs your own OpenAI setup; roadmap uses it to review plans.
 - Roadmap works with GitHub repositories only: your project needs a GitHub remote.
+- Several people on one repository: each needs this version of the plugin or a newer one. An older one refuses to start beside another roadmap.
 - On Windows: Git for Windows, which brings Git Bash.
 - `/roadmap:run` must be typed in a session started with `claude --permission-mode bypassPermissions`, because a run starts many agents that cannot stop to ask you before each command. In that mode agents run commands on your machine without asking; use it only in a repository you trust. When you build on a separate trunk such as `dev`, roadmap asks you every time before it releases that trunk to main; when you build on main itself, each slice merges into main as it finishes.
 
@@ -84,6 +85,7 @@ If Claude Code stops with "Autocompact is thrashing", the context filled up agai
 | Finish | `/roadmap:tune` | Adds a round of fixes to the same roadmap. |
 | | `/roadmap:done` | Asks you once, releases the work to main, and closes the roadmap. |
 | Lost | `/roadmap:next` | Says where things stand and what to type next. Answer "go" and it carries on. |
+| | `/roadmap:takeover` | Moves a roadmap to this machine. |
 | Also installed | `/roadgit` | Takes the next git step: commit, push, pull request, and merge when you say so. |
 | | `/roadwiki:*` | Keeps the wiki inside your repository: `init`, `compile`, `check`. |
 | | `/contract` | For one long build: writes the checks first, then builds until they all pass. |

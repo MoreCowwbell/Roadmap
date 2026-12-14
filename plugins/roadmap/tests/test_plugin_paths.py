@@ -369,6 +369,7 @@ def test_missing_sibling_is_plain_error(tmp_path: Path, fake_claude: Any) -> Non
     env["PATH"] = os.pathsep.join([str(fake.bin_dir), ORIGINAL_PATH])
     env["ROADMAP_PLUGIN_ROADGIT"] = str(PLUGINS / "roadgit")
     env["ROADMAP_PLUGIN_ROADWIKI"] = str(tmp_path / "uninstalled-roadwiki")
+    env["ROADMAP_INSTALLATION"] = rs.installation_id()  # the installation that writes the roadmap below
     (repo / "docs" / "wiki").mkdir(parents=True)
     (repo / "docs" / "wiki" / "index.md").write_text("# Index\n", encoding="utf-8")
     state = rs.init_state("demo", repo, {"concurrency": 1, "slices": [], "gates": []})

@@ -24,7 +24,8 @@
     "./skills/go",
     "./skills/ask",
     "./skills/models",
-    "./skills/bro"
+    "./skills/bro",
+    "./skills/takeover"
   ],
   "userConfig": {
     "worktree_root": {

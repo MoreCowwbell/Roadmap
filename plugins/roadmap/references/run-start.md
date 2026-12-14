@@ -65,7 +65,11 @@ Then, by the header status:
 - `manifest`: a first run; continue at §2.
 - `running`: a resume (§11.2). When the Log holds an `approval asked: <names>` entry with no
   `approved <names>` entry after it, the approval record (§2) comes first.
-- `tuning`: a tune round from `/roadmap:tune`. First `STATE rules install`: the
+- `tuning`: a tune round from `/roadmap:tune`. First bring home's trunk up to origin:
+  `cd "<home>" && git fetch origin && git merge --ff-only origin/<trunk>`; when the merge refuses
+  because the trunk `<trunk>` holds commits origin lacks, `cd "<home>" && STATE trunk push` (it
+  replays them onto origin); because a local change is in the way, show git's line and go on (the
+  bookkeeping commit's push replays this roadmap's commits onto origin). Then `STATE rules install`: the
   tail retired the "Roadmap sessions" section, and the round's planners and leads need it.
   Then run `STATE status`: when its `last_wave` exceeds `wave`, run
   `set header wave=<last_wave>` and `log "wave <last_wave> started"`. Then the bookkeeping
@@ -126,8 +130,12 @@ Rows of note:
 
 Every failing row carries a `fix`: `kind` (`auto`, `ask` or `user`), `commands` (shell lines
 to run from `cwd`, empty for `user`), `cwd` and `note` (the one-line safety fact or warning).
-None of them ever stashes, resets, cleans, rebases or forces; the script refuses such a
-command when it builds the fix and again when it runs it. Then, in this order:
+None of the shell commands of a fix ever stashes, resets, cleans, rebases or forces; the script
+refuses such a command when it builds the fix and again when it runs it. One fix is the script's
+own `trunk push`: the auto fix of a trunk ahead of or diverged from `origin/<trunk>` whose
+unpushed commits are all this roadmap's bookkeeping. Inside the script it replays those commits
+onto `origin/<trunk>` (a rebase that puts uncommitted work back), then pushes; it never forces.
+Then, in this order:
 
 1. **Auto.** Any failing row of kind `auto`:
    `STATE preflight --fix auto --model '<model id>'`. It runs

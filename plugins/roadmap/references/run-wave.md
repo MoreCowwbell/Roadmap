@@ -183,7 +183,7 @@ After an integration PR lands (§10 step 4), or after a wave's last per-slice me
 2. `<reply>` is the report file its reply names (§9); run
    `STATE report <reply> --kind librarian`.
 3. `status: done`: `STATE agent end librarian-w<N> --outcome done --from <reply>`,
-   `cd "<home>" && git push origin <trunk>:<trunk>`, then
+   `cd "<home>" && STATE trunk push`, then
    `log "compiled <notes> notes"` with the count of raw notes it compiled, one
    `log --from "<scratchpad>/compile-note.txt"` per collision it lists, the file written with the Write tool to
    hold `compile note: <text>`, one
@@ -191,7 +191,7 @@ After an integration PR lands (§10 step 4), or after a wave's last per-slice me
    hold `raw note skipped: <note> (<reason>)` (notes
    left unfiled because they fail validation; absent or `none` means none), and the
    bookkeeping commit. Keep the `skipped` entries for the quiescence report (§15).
-4. `status: blocked`: push the `Compile` commits it made, if any,
+4. `status: blocked`: push the `Compile` commits it made, if any (`cd "<home>" && STATE trunk push`),
    `STATE agent end librarian-w<N> --outcome blocked --from <reply>` (the script writes its
    collisions, or its skipped notes, into the Log line), make the bookkeeping commit, and continue.
    A reply the script refuses, or none: `agent end librarian-w<N> --outcome no-report` and the restart
@@ -234,7 +234,7 @@ When `status` says `wave_done` and `last_wave` exceeds `wave`, after §12:
 3. `STATE todo tick <id>` for each slice merged this wave.
 4. `STATE set header wave=<N+1>`, `log "wave <N+1> started"`, and one bookkeeping
    commit that also adds TODOS.md:
-   `git add docs/roadmap TODOS.md && git commit -m "Update roadmap <slug>" && git push origin <trunk>:<trunk>`.
+   `git add docs/roadmap TODOS.md && git commit -m "Update roadmap <slug>" && STATE trunk push`.
 5. Follow `references/planning.md` from step 3 for the new wave: step 3 re-checks the early plans first and waits for an early planner still running. A slice the user marked
    `sit_in` prints its sit-in block (planning step 4): that is the one wave-boundary stop, for
    that slice only; the others plan unattended. Planning step 6 derives and prints the

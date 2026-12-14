@@ -1,6 +1,6 @@
 ---
 name: run
-description: The roadmap orchestrator (PM), in home (<home>) on the trunk (<trunk>). At setup, planning or tuning it shows the slice screens and plans the slices through planner subagents up to the manifest's approval line. Typing /roadmap:run after that line is the standing approval for everything the line names - it runs preflight, fixes the failures that are safe to fix itself and proposes the rest with a yes, captures the trunk's test baseline, starts the board, creates one worktree per slice, runs a one-slice smoke, dispatches slice leads within concurrency and dependency order, watches heartbeats, relaunches stale leads, merges slice PRs into their repository's trunk per the manifest policy or integrates them in its own worktree through an integrator subagent, resumes orphaned runs, compiles the repo wiki through a librarian subagent and captures at each wave boundary, plans the next wave without stopping, and runs the tail (checks, TODOS, changelog, rules retire, worktree removal by the stored list, stopping the processes that hold a worktree and deleting a folder git left behind) up to one stop at merged, whose Next block offers two separate choices, /roadmap:tune (one more round) or /roadmap:done (the whole close). A merge conflict at a slice's cut goes to a cut agent, and what it cannot settle becomes one question for the user, answered with `cut <id> yes`, `cut <id> done` or `cut <id> <instruction>`. Gates only the user can close are announced once they become ready, listed as Waiting on you; every rest ends with the clean-session Next block. Triggers on /roadmap:run [tick <gate>... | cut <id> <reply>]. User-invoked only.
+description: The roadmap orchestrator (PM), in home (<home>) on the trunk (<trunk>). At setup, planning or tuning it shows the slice screens and plans the slices through planner subagents up to the manifest's approval line. Typing /roadmap:run after that line is the standing approval for everything the line names - it runs preflight, fixes the failures that are safe to fix itself and proposes the rest with a yes, captures the trunk's test baseline, starts the board, creates one worktree per slice, runs a one-slice smoke, dispatches slice leads within concurrency and dependency order, watches heartbeats, relaunches stale leads, merges slice PRs into their repository's trunk per the manifest policy or integrates them in its own worktree through an integrator subagent, resumes orphaned runs, compiles the repo wiki through a librarian subagent and captures at each wave boundary, plans the next wave without stopping, and runs the tail (checks, TODOS, changelog, rules retire, worktree removal by the stored list) up to one stop at merged, whose Next block offers two separate choices, /roadmap:tune (one more round) or /roadmap:done (the whole close). A merge conflict at a slice's cut goes to a cut agent, and what it cannot settle becomes one question for the user, answered with `cut <id> yes`, `cut <id> done` or `cut <id> <instruction>`. Gates only the user can close are announced once they become ready, listed as Waiting on you; every rest ends with the clean-session Next block. Triggers on /roadmap:run [tick <gate>... | cut <id> <reply>]. User-invoked only.
 argument-hint: "[tick <gate>... | cut <id> <reply>]"
 disable-model-invocation: true
 ---
@@ -105,7 +105,7 @@ wait for the release stop.
 
 **Bookkeeping commit.** Every state change (`set`, `log`, and every subcommand that writes the
 state file) is followed, on the trunk `<trunk>` from home (`<home>`), by
-`git add docs/roadmap && git commit -m "Update roadmap <slug>" && git push origin <trunk>:<trunk>`
+`git add docs/roadmap && git commit -m "Update roadmap <slug>" && STATE trunk push`
 (trailers per `references/git-rules.md`) so a fresh session can resume from the file alone.
 Batch the `set` and `log` calls of one event into one commit.
 
@@ -172,6 +172,7 @@ A second watcher refused while the `watcher:` line does not read `runs mine` (§
 session's whole run: another session drives this roadmap. Start no lead, arm nothing, relaunch and commit
 nothing; tell the user so, and to close one of the two sessions; end the turn (a watcher of this session's
 own that outlived its monitor stops the run the same way, with §9's line to the user instead).
+An error that starts `roadmap <slug> was taken over` stops the whole run: say it, start nothing more.
 A pause (§11.3) is not a stop: the run relaunches a paused slice by itself. Neither is a `cut: resolving` row:
 its agent is working, and the run handles it (§6 step 2).
 

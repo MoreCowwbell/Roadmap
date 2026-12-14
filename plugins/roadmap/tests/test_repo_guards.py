@@ -81,7 +81,7 @@ GIT_CONFIG_RX = re.compile(r"git config((?:\s+(?:-{1,2}[\w-]+|\"[^\"]*\"|<[^>]*>
 GIT_CONFIG_LIST_RX = re.compile(r"[\"']config[\"'],\s*(?:[\"']-{1,2}[\w-]+[\"'],\s*)*[\"']([A-Za-z][\w-]*\.[\w.-]+)[\"']")
 CONFIG_KEY_RX = re.compile(r"[A-Za-z][\w-]*\.[A-Za-z][\w-]*")
 CONFIG_OK = {"roadmap.trunk", "roadmap.open", "user.name", "user.email", "core.longpaths", "core.autocrlf",
-             "commit.gpgsign", "tag.gpgsign", "init.defaultbranch"}
+             "commit.gpgsign", "tag.gpgsign", "init.defaultbranch", "core.attributesfile"}
 EMAIL_RX = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 EMAIL_OK = ("git@github.com",)
 # a dotted version pinned after an at sign: the personal-detail scan reads it as an address
@@ -463,7 +463,7 @@ def test_readme_shape() -> None:
                    "Codex reviews plans, not the finished code."):
         assert phrase in text, f"README lacks: {phrase}"
     assert len(lines) < 110, f"README has {len(lines)} lines"
-    assert len(text.split()) < 1950, f"README has {len(text.split())} words"
+    assert len(text.split()) < 2000, f"README has {len(text.split())} words"
 
 
 def test_readme_facts_match_the_plugin() -> None:
@@ -848,3 +848,63 @@ def test_plugin_python_runs_on_python39() -> None:
     assert not bad, ("Python 3.9 cannot run these (the plugins' floor; the local gate runs 3.12, so only a "
                      "by-hand CI run would see them):\n" + "\n".join(bad))
     assert not unused, "remove these allowances, nothing needs them: " + "; ".join(unused)
+
+
+STATE_SCRIPT = PLUGINS / "roadmap" / "scripts" / "roadmap_state.py"
+# options and refspecs that would rewrite or delete what origin holds
+FORCING = ("--force", "-f", "--force-with-lease", "--force-if-includes", "--mirror", "--delete", "-d", "--prune")
+
+
+def literal_prefix(node: ast.expr) -> str:
+    """A string constant's text, or an f-string's text up to its first `{}`; empty for anything else."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr) and node.values:
+        first = node.values[0]
+        return first.value if isinstance(first, ast.Constant) and isinstance(first.value, str) else ""
+    return ""
+
+
+def git_word_lists(tree: ast.Module, verb: str) -> Iterator[Tuple[str, int, List[str]]]:
+    """Every list, tuple or call's positional arguments holding the string `verb`, with the top-level
+    function or class it sits in and each element's literal text (see `literal_prefix`)."""
+    for top in tree.body:
+        owner = getattr(top, "name", "<module>")
+        for node in ast.walk(top):
+            items = node.elts if isinstance(node, (ast.List, ast.Tuple)) else node.args if isinstance(node, ast.Call) else None
+            if not items:
+                continue
+            words = [literal_prefix(item) for item in items]
+            if any(isinstance(item, ast.Constant) and item.value == verb for item in items):
+                yield owner, node.lineno, words
+
+
+def test_the_state_script_forces_no_push_and_rebases_only_the_trunk() -> None:
+    """No `git push` the state script builds carries a forcing option or a `+`/`:` refspec, and its only
+    `rebase` is the trunk's replay: `_rebase_trunk` (the trunk's unpushed commits onto `origin/<trunk>`),
+    called by `_replay` alone after it checked that home is on the trunk, and `_replay`'s abort."""
+    text = STATE_SCRIPT.read_text(encoding="utf-8")
+    tree = ast.parse(text)
+    pushes = list(git_word_lists(tree, "push"))
+    assert {"_push_trunk", "trunk_sync_fix"} <= {owner for owner, _, _ in pushes}, pushes
+    bad = [f"line {line}: {words}" for _, line, words in pushes
+           if any(word in FORCING or word.startswith(("+", ":", "--force")) for word in words)]
+    assert not bad, "a forced push:\n" + "\n".join(bad)
+    rebases = sorted((owner, words) for owner, _, words in git_word_lists(tree, "rebase"))
+    assert rebases == [
+        ("_continue_rebase", ["-c", "core.attributesFile=", "-c", "core.editor=true", "rebase", "--continue"]),
+        ("_rebase_trunk", ["-c", "core.attributesFile=", "rebase", "--autostash", "origin/"]),
+        ("_replay", ["rebase", "--abort"]),
+    ], rebases
+    functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+    callers = {name for name, node in functions.items() for call in ast.walk(node)
+               if isinstance(call, ast.Call) and getattr(call.func, "id", "") == "_rebase_trunk"}
+    assert callers == {"_replay"}, callers
+    continuers = {name for name, node in functions.items() for call in ast.walk(node)
+                  if isinstance(call, ast.Call) and getattr(call.func, "id", "") == "_continue_rebase"}
+    assert continuers == {"_replay"}, continuers
+    replay = ast.get_source_segment(text, functions["_replay"]) or ""
+    assert replay.index("gs.current_branch(root) != trunk") < replay.index("_rebase_trunk("), "home is on the trunk first"
+    replayers = {name for name, node in functions.items() for call in ast.walk(node)
+                 if isinstance(call, ast.Call) and getattr(call.func, "id", "") == "_replay"}
+    assert replayers == {"trunk_push"}, replayers

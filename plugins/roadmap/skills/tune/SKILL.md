@@ -149,7 +149,7 @@ Then, for each slice, write the decisions from §3 to `<scratchpad>/answers-<id>
 
 Commit on the trunk `<trunk>` from home (`<home>`), with the trailers `references/git-rules.md`
 names:
-`cd "<home>" && git add docs/roadmap TODOS.md && git commit -m "Update roadmap <slug>" && git push origin <trunk>:<trunk>`
+`cd "<home>" && git add docs/roadmap TODOS.md && git commit -m "Update roadmap <slug>" && python3 "${CLAUDE_PLUGIN_ROOT}/scripts/roadmap_state.py" --data "${CLAUDE_PLUGIN_DATA}" trunk push`
 (leave `TODOS.md` out when §2 added nothing).
 
 ## 5. Hand-off

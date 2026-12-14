@@ -11,7 +11,7 @@ skill you follow, run through Bash
 from home (`cd "<home>" &&`). Every subcommand prints JSON; `{"error": ...}` means stop and show
 it. Write `STATE` out in full in every command you run. The bookkeeping commit is, on the
 trunk `<trunk>` from home (`<home>`), with the trailers `git-rules.md` names:
-`git add docs/roadmap && git commit -m "Update roadmap <slug>" && git push origin <trunk>:<trunk>`.
+`git add docs/roadmap && git commit -m "Update roadmap <slug>" && STATE trunk push`.
 
 1. **Checks.** From home on the trunk, run `git pull --ff-only`. Then run every line of the
    Success criteria section of `docs/roadmap/<slug>.md`: `- checks:` first, then each slice's
@@ -55,10 +55,12 @@ trunk `<trunk>` from home (`<home>`), with the trailers `git-rules.md` names:
    every `as_of`. Once it is filled, run `STATE mark tail-note --value <the note's path>` at once.
    When `marks` in `STATE status` already holds `tail-note` (a re-entry), the note is at that
    path: do not create another.
-5. **Rules.** Run `STATE rules retire`. It keeps only the `(permanent)` lines of the
-   "Roadmap sessions" section of `CLAUDE.md`. A lesson from this run that should outlive it (a
-   rule a lead broke, a gate found late) goes into the user's own permanent sections of
-   `CLAUDE.md` as one line; say which line you added.
+5. **Rules.** Run `STATE rules retire`. It passes this roadmap's slug, the one of its state
+   file, and removes only this roadmap's line from the "Roadmap sessions" section of
+   `CLAUDE.md`: a teammate's roadmap line stays. When no other roadmap's line is left, it keeps
+   only the `(permanent)` lines. A lesson from this run that should outlive it (a rule a lead
+   broke, a gate found late) goes into the user's own permanent sections of `CLAUDE.md` as one
+   line; say which line you added.
 6. **Status.** Run `STATE set header status=merged`, then `STATE log "merged"`,
    then `STATE status --write-map` for the final map. Setting `merged` regenerates
    `docs/roadmap/<slug>.you.md` with its close lines. Then `STATE gates ready`:
@@ -70,7 +72,7 @@ trunk `<trunk>` from home (`<home>`), with the trailers `git-rules.md` names:
    as printed, then commit:
 
    ```
-   <command> && git commit -m "Update roadmap <slug>" && git push origin <trunk>:<trunk>
+   <command> && git commit -m "Update roadmap <slug>" && STATE trunk push
    ```
 
    Never write the list by hand: one missing path makes `git add` refuse the whole list, and

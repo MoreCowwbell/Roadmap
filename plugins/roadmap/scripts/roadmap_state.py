@@ -59,6 +59,8 @@ compact-window  write: the compaction window for one model into home's .claude/s
             (preflight's `compact window` fix, run after a yes)
 marker      write, clear or show the repository's roadmap marker (git config roadmap.open)
 locate      the roadmap's slug, status and home, from any checkout of the repository
+trunk       push: push the trunk from home; when origin moved, replay this machine's unpushed
+            commits onto origin's trunk and push again (never forced)
 next        the recovery brief for /roadmap:next: where the roadmap stands, what to do, the one
             command to type and its folder, the board, quiet slices, how to resume
 slices      add: more slices and gates for the cut, at status intake
@@ -91,6 +93,7 @@ import math
 import hashlib
 import os
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -213,8 +216,10 @@ HEADER_KEYS: tuple[str, ...] = (
     "implementers-per-lead", "stale-after", "wave", "env-template",
     "setup-install", "setup-env-source", "setup-port-base", "setup-checks",
     "preview-url", "board-url", "board-pid", "baseline-failures", "codex", "integration-worktree",
-    "approved-repos", "tune-round", "home-created",
+    "approved-repos", "tune-round", "home-created", "owner",
 )
+# a header key a state file may lack (files written before it existed) and that renders only when it holds a value
+OPTIONAL_HEADER_KEYS: tuple[str, ...] = ("owner",)
 # `released` is the only terminal status
 STATUSES: tuple[str, ...] = ("intake", "setup", "planning", "manifest", "running", "merged", "tuning", "released")
 SLICE_COLUMNS: tuple[str, ...] = (
@@ -270,8 +275,15 @@ HEADER_DEFAULTS: dict[str, str] = {
     "env-template": "", "setup-install": "", "setup-env-source": "", "setup-port-base": "",
     "setup-checks": "", "preview-url": "", "board-url": "", "board-pid": "",
     "baseline-failures": "", "codex": "on", "integration-worktree": "", "approved-repos": "",
-    "tune-round": "0", "home-created": "no",
+    "tune-round": "0", "home-created": "no", "owner": "",
 }
+# who runs a roadmap: the `owner` header key is `<installation id> <label>`; the id is this installation's,
+# kept in the data folder (or given by the environment), the label is `git config user.name`
+INSTALLATION_ENV = "ROADMAP_INSTALLATION"
+INSTALLATION_FILE = "installation.json"
+INSTALLATION_ENV_RE = re.compile(r"[a-z0-9][a-z0-9-]{3,63}")
+INSTALLATION_FILE_RE = re.compile(r"[0-9a-f]{32}")
+NOT_OWNER = "roadmap {slug} belongs to {label}: this installation does not run or change it"
 
 
 # --------------------------------------------------------------------------
@@ -415,10 +427,10 @@ def parse_state(text: str, source: str = "<text>") -> State:
             header[key] = value.strip()
         else:
             blocks[current].append((index, line))
-    missing_keys = [key for key in HEADER_KEYS if key not in header]
+    missing_keys = [key for key in HEADER_KEYS if key not in header and key not in OPTIONAL_HEADER_KEYS]
     if missing_keys:
         raise RoadmapError(f"{source}: header missing {missing_keys}")
-    header = {key: header[key] for key in HEADER_KEYS}
+    header = {key: header.get(key, "") for key in HEADER_KEYS}
     if header["status"] not in STATUSES:
         raise RoadmapError(f"{source}: status {header['status']!r} not in {STATUSES}")
     if header["merge-policy"] not in ("per-slice", "integrate"):
@@ -776,7 +788,10 @@ def announce_ready_gates(state: State, payload: dict[str, Any]) -> dict[str, Any
 
 def render_state(state: State) -> str:
     out = [f"# Roadmap: {state.slug}", ""]
-    out.extend(f"{key}: {state.header.get(key, '')}" for key in HEADER_KEYS)
+    out.extend(
+        f"{key}: {state.header.get(key, '')}" for key in HEADER_KEYS
+        if key not in OPTIONAL_HEADER_KEYS or state.header.get(key, "")
+    )
     out.extend(["", "## Slices", "", _render_table(SLICE_COLUMNS, state.slices)])
     out.extend(["## Gates", "", _render_table(GATE_COLUMNS, state.gates)])
     # no other repository, no table: the empty section reads back as no repos
@@ -821,22 +836,51 @@ def find_state_file(root: Path, slug: str | None) -> Path:
         if not path.is_file():
             raise RoadmapError(f"no roadmap file at {path}")
         return path
-    candidates = state_files(folder)
-    if not candidates:
+    local = local_roadmaps(root)
+    if not local:
         raise RoadmapError(f"no roadmap file under {folder}; run /roadmap:setup first")
-    if len(candidates) == 1:
-        return candidates[0]
-    # several: the slug the marker names, else the one roadmap not yet released
+    candidates = [item["path"] for item in local]
+    if len(local) == 1:
+        if local[0]["mine"] or local[0]["status"] == "released":
+            return candidates[0]
+        raise _no_roadmap_here(root)
+    # several: the slug the marker names, else the one open roadmap of this installation's; a teammate's
+    # open roadmap beside none of mine is no roadmap here
     marker = marker_read(root)
     if marker is not None:
         named = folder / f"{marker['slug']}.md"
         if named in candidates:
             return named
-    still_open = [candidate for candidate in candidates if _file_status(candidate) != "released"]
-    if len(still_open) == 1:
-        return still_open[0]
-    names = ", ".join(path.stem for path in candidates)
+    open_mine = [item["path"] for item in local if item["mine"] and item["open"]]
+    if len(open_mine) == 1:
+        return open_mine[0]
+    if not open_mine and any(item["open"] for item in local):
+        raise _no_roadmap_here(root)
+    names = ", ".join(path.stem for path in (open_mine or candidates))
     raise RoadmapError(f"several roadmaps ({names}); pass --slug <slug>")
+
+
+def _no_roadmap_here(root: Path) -> RoadmapError:
+    """`NO_ROADMAP`, or `TAKEN_OVER` while this clone's marker names a roadmap taken over from it (`moved_from_here`)."""
+    marker = marker_read(root)
+    moved = moved_from_here(root, marker["slug"]) if marker is not None else None
+    if marker is not None and moved is not None:
+        return RoadmapError(TAKEN_OVER.format(slug=marker["slug"], label=owner_name(*moved)))
+    return RoadmapError(NO_ROADMAP)
+
+
+def local_roadmaps(root: Path) -> list[dict[str, Any]]:
+    """The checkout's state files, each sketched (`sketch_roadmap`, never `parse_state`), with `mine`
+    (`owns`, asked with `root`) and its `path`. An unreadable file is sketched from no text."""
+    found: list[dict[str, Any]] = []
+    for path in state_files(root / STATE_DIR):
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+        except (OSError, ValueError):
+            text = ""
+        sketch = sketch_roadmap(text, path.stem)
+        found.append({**sketch, "mine": _sketch_mine(sketch, root), "path": path})
+    return found
 
 
 # what a state file written by an older version may lack (its reader was removed): header keys,
@@ -884,7 +928,7 @@ def old_format(text: str) -> bool:
     if not text.startswith("# Roadmap: "):
         return False
     header, sections = _sketch(text)
-    missing = [("key", k) for k in HEADER_KEYS if k not in header]
+    missing = [("key", k) for k in HEADER_KEYS if k not in header and k not in OPTIONAL_HEADER_KEYS]
     missing += [("section", s) for s in ("Slices", "Gates", "Repos", "Context", *SECTIONS) if s not in sections and s not in OPTIONAL_SECTIONS]
     tables: dict[str, list[list[str]]] = {}
     for name, columns in (("Slices", SLICE_COLUMNS), ("Gates", GATE_COLUMNS)):
@@ -898,6 +942,51 @@ def old_format(text: str) -> bool:
     other_lane = lane is not None and any(len(row) > lane and row[lane].startswith("other:") for row in gates[1:])
     old_sign = ("Gates", "ready-when") in missing or header.get("status") == "done" or other_lane
     return old_sign and all(item in known for item in missing)
+
+
+SKETCH_SLICE_KEYS: tuple[str, ...] = ("id", "title", "description", "branch", "pr", "plan")
+
+
+def sketch_roadmap(text: str, slug: str) -> dict[str, Any]:
+    """What can be read of a teammate's state file, written by any version: never raises. Unknown
+    header keys, sections and columns are skipped; a missing or unknown status, a Slices table
+    whose header row is not found, a row with the wrong number of cells, prose in the table, or
+    no `## Gates` section after it (a file cut inside its Slices table) flag it `unreadable`."""
+    text = text[1:] if text.startswith("\ufeff") else text  # as utf-8-sig: a PowerShell Out-File BOM
+    header, sections = _sketch(text)
+    unreadable = not text.startswith("# Roadmap: ")
+    status = header.get("status", "")
+    if status not in STATUSES:
+        status, unreadable = "", True
+    owner_id, _, label = header.get("owner", "").partition(" ")
+    slices: list[dict[str, str]] = []
+    columns: list[str] = []
+    for line in sections.get("Slices", []):
+        if not line.strip():
+            continue
+        if not line.strip().startswith("|"):
+            unreadable = True
+            continue
+        cells = _split_cells(line)
+        if not columns:
+            if "id" in cells:
+                columns = cells
+            else:
+                unreadable = True
+            continue
+        if all(set(cell) <= set("-: ") for cell in cells):
+            continue
+        row = dict(zip(columns, cells))
+        if len(cells) != len(columns) or not ID_RE.match(row.get("id", "")):
+            unreadable = True
+            continue
+        slices.append({key: row.get(key, "") for key in SKETCH_SLICE_KEYS})
+    if not columns or "Gates" not in sections:
+        unreadable = True
+    return {
+        "slug": slug, "status": status, "open": status != "released", "owner_id": owner_id.strip(),
+        "owner_label": label.strip(), "home": header.get("home", ""), "slices": slices, "unreadable": unreadable,
+    }
 
 
 def _closed_old_format(path: Path) -> bool:
@@ -923,10 +1012,27 @@ def _file_status(path: Path) -> str:
         return ""
 
 
+def _sketch_mine(sketch: dict[str, Any], root: Path | None) -> bool:
+    """`owns` on a sketch. A file that names no owner and cannot be read is left to the strict parser
+    (as before the owner key): whose it is cannot be told, and the parser says what is wrong with it."""
+    if not sketch["owner_id"] and sketch["unreadable"]:
+        return True
+    return owns(sketch["owner_id"], sketch["home"], sketch["slug"], root, closed=sketch["status"] == "released")
+
+
 def load_state(root: Path, slug: str | None) -> State:
+    """This installation's roadmap: a teammate's file is refused (`NotOwnerError`) from its sketch,
+    before the strict parser reads it."""
     path = find_state_file(root, slug)
     # utf-8-sig: a file last written by PowerShell's Out-File starts with a BOM
     text = path.read_text(encoding="utf-8-sig")
+    sketch = sketch_roadmap(text, path.stem)
+    if not _sketch_mine(sketch, root):
+        moved = moved_from_here(root, sketch["slug"])
+        if moved is not None:
+            raise RoadmapError(TAKEN_OVER.format(slug=sketch["slug"], label=owner_name(*moved)))
+        label = owner_name(sketch["owner_id"], sketch["owner_label"])
+        raise NotOwnerError(NOT_OWNER.format(slug=sketch["slug"], label=label))
     try:
         state = parse_state(text, str(path))
     except RoadmapError as exc:
@@ -976,28 +1082,301 @@ def _state_lock_path(path: Path) -> Path:
     return folder / (hashlib.sha1(key.encode("utf-8")).hexdigest() + ".lock")
 
 
-def save_state(state: State) -> None:
+def _installation_read(path: Path) -> str | None:
+    """The id in the installation file; None when it is missing or unreadable."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    ident = data.get("id") if isinstance(data, dict) else None
+    return ident if isinstance(ident, str) and INSTALLATION_FILE_RE.fullmatch(ident) else None
+
+
+def installation_id() -> str:
+    """This installation's id: `ROADMAP_INSTALLATION` when set, else the one in the data folder's
+    installation file, made once (32 lowercase hex characters) when the file is missing or unreadable.
+    The file is written whole beside itself and linked into place, so two first calls at once keep one id."""
+    value = os.environ.get(INSTALLATION_ENV, "")
+    if value:
+        if not INSTALLATION_ENV_RE.fullmatch(value):
+            raise RoadmapError(
+                f"{INSTALLATION_ENV}={value!r} is not an installation id: use 4 to 64 lowercase letters, digits"
+                " and dashes, starting with a letter or a digit"
+            )
+        return value
+    path = data_dir() / INSTALLATION_FILE
+    found = _installation_read(path)
+    if found:
+        return found
+    ident = secrets.token_hex(16)  # as uuid.uuid4().hex: 32 random lowercase hex characters
+    temp = path.with_name(f"{INSTALLATION_FILE}.{ident}.tmp")
+    _write_text(temp, json.dumps({"version": 1, "id": ident}) + "\n", "\n")
+    try:
+        if path.exists():  # unreadable: replaced
+            os.replace(str(temp), str(path))
+        else:
+            try:
+                os.link(str(temp), str(path))
+            except FileExistsError:
+                pass  # another process made it first: its id is the one
+            except OSError:  # a file system without hard links
+                os.replace(str(temp), str(path))
+    finally:
+        temp.unlink(missing_ok=True)
+    return _installation_read(path) or ident
+
+
+def owner_label(root: Path) -> str:
+    """`git config user.name` read in `root` (or its nearest existing parent), stripped and on one line;
+    the installation id's first 8 characters when it is unset or cannot be read."""
+    folder = next((path for path in (root, *root.parents) if path.is_dir()), None)
+    name: str | None = None
+    if folder is not None:
+        try:
+            name = gs._git_out(["config", "user.name"], folder)
+        except (OSError, gs.GitStateError):
+            name = None
+    label = (name or "").replace("\r", "").replace("\n", "").strip()
+    return label or installation_id()[:8]
+
+
+def owner_of(state: State) -> tuple[str, str]:
+    """`(id, label)` of the `owner` header key; `("", "")` when the key is empty."""
+    owner_id, _, label = state.header.get("owner", "").strip().partition(" ")
+    return owner_id, label.strip()
+
+
+def owns(owner_id: str, home: str, slug: str, root: Path | None, closed: bool = False) -> bool:
+    """Whether this installation runs the roadmap `slug` whose owner id and home are these. A file that
+    names an id is this installation's only when the id is its own. A file without one (from before
+    the key) is adopted outside a git checkout. In the checkout `root` it is adopted only when its home
+    folder exists, and then when the marker names it, or when `root` is the home itself. When `root` is
+    the home, an open roadmap also needs one more sign that it is this installation's: origin does not
+    hold the file (`_origin_holds`), or this installation's registry lists it with this home
+    (`_registry_lists`). A file origin holds may have come from a teammate whose checkout has the same
+    path, and a teammate has neither this clone's marker nor this installation's registry. A `closed`
+    roadmap (`released`) needs no such sign: nobody runs it, and its close cleared the marker and the
+    registry entry. Neither the marker nor the registry entry counts while a takeover from another machine that
+    wrote them has not landed here (`_takeover_unlanded`): the skill's undo puts the old owner's file back beside
+    them. Two clones on one machine never both adopt it."""
+    if owner_id:
+        return owner_id == installation_id()
+    if root is None:
+        return True
+    try:
+        if _marker_config(root) is None:
+            return True
+    except (OSError, gs.GitStateError):
+        return True
+    if not home or not Path(home).is_dir():
+        return False
+    unlanded = _takeover_unlanded(root, slug, owner_id)
+    marker = marker_read(root)
+    if marker is not None and marker["slug"] == slug and not unlanded:
+        return True
+    if not gs._same_path(Path(home), root):
+        return False
+    return closed or (not unlanded and _registry_lists(root, slug, home)) or not _origin_holds(root, slug)
+
+
+def _takeover_unlanded(root: Path, slug: str, owner_id: str | None) -> bool:
+    """Whether this installation's tracking of the roadmap `slug` (the marker and the registry entry) was written by
+    a takeover from another machine that has not landed here. Such a takeover records in the registry entry whom it
+    took the roadmap from (`taken_from`: the old owner id, or `none`). It has not landed while the state file still
+    names that owner: `owner_id`, the file's owner id, equals the record (an empty one for `none`). The skill's undo
+    of a takeover commit leaves the marker and the entry; the file is the old owner's again. A later tracking
+    rebuilds the entry without the record. No file (`owner_id` None), and a registry that cannot be read, read as
+    no record."""
+    if owner_id is None:
+        return False
+    try:
+        repo = _main_repo_name(root)
+        return any(
+            entry.get("repo") == repo and entry.get("slug") == slug and entry.get("taken_from") == (owner_id or "none")
+            for entry in registry_list()
+        )
+    except (RoadmapError, OSError, ValueError, gs.GitStateError):
+        return False
+
+
+def _registry_lists(root: Path, slug: str, home: str | None = None) -> bool:
+    """Whether this installation's registry lists the roadmap `slug` for the repository of `root`, and with
+    `home` when one is given. A registry that cannot be read reads as not listed."""
+    try:
+        repo = _main_repo_name(root)
+        return any(
+            entry.get("repo") == repo and entry.get("slug") == slug
+            and (home is None or gs._same_path(Path(str(entry.get("home"))), Path(home)))
+            for entry in registry_list()
+        )
+    except (RoadmapError, OSError, ValueError, gs.GitStateError):
+        return False
+
+
+def _origin_holds(root: Path, slug: str) -> bool:
+    """Whether origin holds `docs/roadmap/<slug>.md` on the tip of a trunk it may live on: the configured
+    `roadmap.trunk`, `dev`, the main branch, and the branch checked out here (a fresh clone has no
+    `roadmap.trunk`, and its trunk may have another name). Read from the remote refs as they stand: no fetch. No
+    origin, and any git failure, read as not held."""
+    try:
+        if not gs.has_origin(root):
+            return False
+        names = (
+            gs._git_out(["config", "--get", gs.TRUNK_CONFIG_KEY], root), "dev", gs.detect_main_branch(root),
+            gs.current_branch(root),
+        )
+        for name in dict.fromkeys(name for name in names if name):
+            ref = f"refs/remotes/origin/{name}:{STATE_DIR}/{slug}.md"
+            if gs._git(["cat-file", "-e", ref], root).returncode == 0:
+                return True
+    except (OSError, gs.GitStateError):
+        return False
+    return False
+
+
+def taken_over_here(slug: str, root: Path | None) -> tuple[str, str] | None:
+    """`taken_over` for the roadmap `slug` on the trunk of the checkout `root` (`roadmap.trunk`, else the main
+    branch), read from the refs as they stand: no fetch. None outside a git checkout, when the trunk or
+    `origin/<trunk>` is missing, when both point at one commit (nothing to tell apart), and on any git failure."""
+    if root is None or not root.is_dir():
+        return None
+    try:
+        trunk = gs._git_out(["config", "--get", gs.TRUNK_CONFIG_KEY], root) or gs.detect_main_branch(root)
+        if not trunk:
+            return None
+        heads = gs._git_out(["rev-parse", "--verify", "--quiet", f"refs/heads/{trunk}"], root)
+        theirs = gs._git_out(["rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{trunk}"], root)
+    except (OSError, gs.GitStateError):
+        return None
+    if not heads or not theirs or heads == theirs:
+        return None
+    return taken_over(root, trunk, slug)
+
+
+def moved_from_here(root: Path, slug: str) -> tuple[str, str] | None:
+    """The owner `(id, label)` of the roadmap `slug` when it was taken over from this clone and this clone has
+    pulled it since. The marker names `slug`, and the state file (at the marker's home, else here) names another
+    installation's id. Then it was taken from here when the file names another home than the marker's, or when
+    any `takeover: from <old> to <new>` Log line names this installation as `<old>`, also after later takeovers
+    by others (`_taken_from_this_installation`). Two machines can hold one checkout path, so the home alone
+    cannot tell. A roadmap from before the owner key was taken `from none`: it was taken from here when this
+    installation's registry still lists it for this repository. None otherwise: a lost id keeps its home, and a
+    new id is never the `<old>` of a Log line nor holds the old registry."""
+    marker = marker_read(root)
+    if marker is None or marker["slug"] != slug:
+        return None
+    for folder in (Path(marker["home"]), root):
+        path = folder / STATE_DIR / f"{slug}.md"
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+        except (OSError, ValueError):
+            return None
+        sketch = sketch_roadmap(text, slug)
+        owner_id = sketch["owner_id"]
+        if not owner_id or owner_id == installation_id():
+            return None
+        moved = sketch["home"] and not gs._same_path(Path(sketch["home"]), Path(marker["home"]))
+        if moved or _taken_from_this_installation(text, root, slug):
+            return owner_id, sketch["owner_label"]
+        return None
+    return None
+
+
+def _taken_from_this_installation(text: str, root: Path, slug: str) -> bool:
+    """Some takeover Log line of the state file took the roadmap `slug` from this installation: its `<old>` is
+    this installation's id, or `none` while this installation's registry still lists `slug` for this
+    repository. Any line counts, not only the last: had this installation taken the roadmap back since, it
+    would own it now. The Log is read with `_sketch`, never `parse_state`."""
+    me = installation_id()
+    listed: bool | None = None
+    for line in _sketch(text)[1].get("Log", []):
+        taken = TAKEOVER_LOG_RE.match(line.strip())
+        if taken is None:
+            continue
+        if taken.group(2) == me:
+            return True
+        if taken.group(2) == "none":
+            if listed is None:
+                listed = _registry_lists(root, slug)
+            if listed:
+                return True
+    return False
+
+
+def is_mine(state: State, root: Path | None = None) -> bool:
+    """`owns` on the state's values, and not taken over: origin's trunk does not name another owner since this
+    machine's copy (`taken_over_here`, asked only of a roadmap `owns` gives to this installation)."""
+    closed = state.header.get("status") == "released"
+    if not owns(owner_of(state)[0], state.header.get("home", ""), state.slug, root, closed=closed):
+        return False
+    return taken_over_here(state.slug, root) is None
+
+
+class NotOwnerError(RoadmapError):
+    """A command asked for a roadmap this installation does not own (`NOT_OWNER`)."""
+
+
+def owner_name(owner_id: str, label: str) -> str:
+    """How a roadmap's owner is named in a message: the label, else the id's first 8 characters."""
+    return label or owner_id[:8] or "another installation"
+
+
+def _not_owner(state: State) -> NotOwnerError:
+    return NotOwnerError(NOT_OWNER.format(slug=state.slug, label=owner_name(*owner_of(state))))
+
+
+class state_lock:  # noqa: N801 - used as a function: `with state_lock(path) as held:`
+    """The lock of one state file (`_state_lock_path`), as a context manager that gives whether it is held.
+    One that cannot be had (an unwritable temp folder, a lock still busy after the wait) gives False and
+    holds nothing: `save_state` then writes without it, `trunk_push` refuses to replay. Locks are per
+    open file, also within one process: nothing under it may call `save_state` on the same file."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.fd: int | None = None
+
+    def __enter__(self) -> bool:
+        try:
+            self.fd = os.open(str(_state_lock_path(self.path)), os.O_RDWR | os.O_CREAT, 0o644)
+            _lock_file(self.fd, "state file")
+        except (OSError, RoadmapError):
+            if self.fd is not None:
+                os.close(self.fd)
+                self.fd = None
+            return False
+        return True
+
+    def __exit__(self, *exc: object) -> None:
+        if self.fd is not None:
+            try:
+                _unlock_file(self.fd)
+            finally:
+                os.close(self.fd)
+                self.fd = None
+
+
+def save_state(state: State, takeover: bool = False) -> None:
     """Write only what the next command can read back: the rendered text is parsed first, and
     a refusal leaves the file on disk as it was. Written without a BOM. Under a lock beside the file,
     a Log line another session appended since this state was loaded is kept (see `_merge_log_with_disk`);
-    every other section is the last writer's."""
+    every other section is the last writer's. A teammate's roadmap is refused unless `takeover`. A file
+    of mine without the `owner` key (from before it) never gets it here: the released script refuses a
+    header line it does not know, and agents started before an update still read the file with it."""
     if state.path is None:
         raise RoadmapError("state has no path")
+    owner_id = owner_of(state)[0]
+    # the checkout that holds `<root>/docs/roadmap/<slug>.md`, asked only of a file without an owner
+    depth = len(PurePosixPath(STATE_DIR).parts)
+    root = state.path.parents[depth] if not owner_id and len(state.path.parents) > depth else None
+    closed = state.header.get("status") == "released"
+    if not takeover and not owns(owner_id, state.header.get("home", ""), state.slug, root, closed=closed):
+        raise _not_owner(state)
     state.path.parent.mkdir(parents=True, exist_ok=True)
     # the lock only protects the merge: when it cannot be had (an unwritable temp folder, a busy lock)
     # the save goes ahead without it, as it did before the lock existed
-    fd: int | None = None
-    try:
-        fd = os.open(str(_state_lock_path(state.path)), os.O_RDWR | os.O_CREAT, 0o644)
-        _lock_file(fd, "state file")
-    except (OSError, RoadmapError):
-        if fd is not None:
-            os.close(fd)
-            fd = None
-        held = False
-    else:
-        held = True
-    try:
+    with state_lock(state.path):
         merged_from = state.sections.get("Log", "")
         _merge_log_with_disk(state)
         try:
@@ -1008,11 +1387,6 @@ def save_state(state: State) -> None:
             raise
         _write_text(state.path, text, "\n")
         state.log_base = _raw_log_lines(state.sections.get("Log", ""))
-    finally:
-        if fd is not None:
-            if held:
-                _unlock_file(fd)
-            os.close(fd)
 
 
 def slice_row(state: State, slice_id: str) -> dict[str, str]:
@@ -1078,6 +1452,8 @@ def append_log(state: State, text: str, now: datetime | None = None) -> None:
 LOG_STAMP = r"^- (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) "
 GO_LOG_RE = re.compile(LOG_STAMP + r"go: (?:on section=(planning|run)|off)$")
 GO_TOOK_LOG_RE = re.compile(LOG_STAMP + r"go took: (\S.*)$")
+# a takeover's line (`takeover`): the old owner's id (`none` for a file from before the owner key), the new one's
+TAKEOVER_LOG_RE = re.compile(LOG_STAMP + r"takeover: from (\S+) to (\S+)$")
 MODELS_LOG_RE = re.compile(
     LOG_STAMP + r"models: (?:top=(" + "|".join(settings.TIER_ALIASES) + r") builder=("
     + "|".join(settings.TIER_ALIASES) + r")|machine)$"
@@ -1484,7 +1860,7 @@ def _models_state(cwd: Path, slug: str | None) -> State | None:
     if found["status"] == "released" or not found["home_ok"]:
         return None
     home = Path(found["home"])
-    still_open = [path.stem for path in state_files(home / STATE_DIR) if _file_status(path) != "released"]
+    still_open = [item["slug"] for item in local_roadmaps(home) if item["mine"] and item["open"]]
     if len(still_open) > 1:
         raise RoadmapError(f"several roadmaps are open ({', '.join(still_open)}); pass --slug <slug>")
     try:
@@ -1695,13 +2071,16 @@ def _blank_gate(**values: str) -> dict[str, str]:
     return row
 
 
-def init_state(slug: str, home: Path, triage: dict[str, Any], status: str = "setup") -> State:
+def init_state(
+    slug: str, home: Path, triage: dict[str, Any], status: str = "setup", root: Path | None = None,
+) -> State:
     validate_id(slug)
     if status not in ("setup", "intake"):
         raise RoadmapError(f"init status {status!r}: setup or intake")
     header = dict(HEADER_DEFAULTS)
     header["status"] = status
     header["home"] = Path(home).resolve().as_posix()
+    header["owner"] = f"{installation_id()} {owner_label(root or Path(home))}"
     if "concurrency" in triage:
         header["concurrency"] = str(int(triage["concurrency"]))
     slices, gates = _triage_rows(triage)
@@ -2902,6 +3281,11 @@ def next_command(state: State, statuses: dict[str, str]) -> str:
 
 
 def require_home(state: State, root: Path) -> None:
+    if not is_mine(state, root):
+        owner = taken_over_here(state.slug, root)
+        if owner is not None:
+            raise RoadmapError(TAKEN_OVER.format(slug=state.slug, label=owner_name(*owner)))
+        raise _not_owner(state)
     home = Path(state.header["home"])
     if not home.is_dir() or not gs._same_path(home, root):
         raise RoadmapError(f"not home: run this from {state.header['home']} (you are in {root.as_posix()})")
@@ -3274,8 +3658,17 @@ def write_map_section(state: State, payload: dict[str, Any]) -> None:
 # --------------------------------------------------------------------------
 
 REFERENCES = Path(__file__).resolve().parents[1] / "references"
+# the file `rules install` and `rules retire` write, at the repository's root
+RULES_FILE = "CLAUDE.md"
 RULES_HEADING = "## Roadmap sessions"
 PERMANENT_MARK = "(permanent)"
+# one roadmap's line of the section (`- Roadmap <slug>: state in ...; home is <home>.`), from the template
+ROADMAP_LINE_RE = re.compile(r"^- Roadmap (?P<slug>[a-z0-9][a-z0-9-]*): ")
+# the section's last line while it holds two or more roadmap lines (teammates' roadmaps on one trunk)
+TEAM_RULE_LINE = (
+    "- Each roadmap line above names its owner's machine. Work only in the home of the roadmap this installation"
+    " owns; `/roadmap:next` says which."
+)
 
 
 def rules_template() -> str:
@@ -3318,14 +3711,27 @@ def _bullets(block: str) -> list[str]:
     return [line.rstrip() for line in block.splitlines() if line.startswith("- ")]
 
 
+def _roadmap_line_slug(line: str) -> str | None:
+    """The slug of a section line that is one roadmap's line, else None."""
+    match = ROADMAP_LINE_RE.match(line)
+    return match.group("slug") if match else None
+
+
+def _others_line(line: str, slug: str) -> bool:
+    """Another roadmap's line, or the team line: neither is this roadmap's to check or replace."""
+    other = _roadmap_line_slug(line)
+    return (other is not None and other != slug) or line.rstrip() == TEAM_RULE_LINE
+
+
 def rules_check(text: str, slug: str, home: str) -> dict[str, Any]:
+    """The section against the one `slug` renders. Another roadmap's line and the team line are no drift."""
     span = rules_find(text)
     expected = _bullets(rules_render(slug, home))
     if span is None:
         return {"present": False, "permanent_ok": False, "missing": expected, "extra": [], "drift": expected}
     live = _bullets("\n".join(text.splitlines()[span[0]:span[1]]))
     missing = [line for line in expected if line not in live]
-    extra = [line for line in live if line not in expected]
+    extra = [line for line in live if line not in expected and not _others_line(line, slug)]
     permanent_ok = all(line in live for line in expected if PERMANENT_MARK in line)
     return {
         "present": True, "permanent_ok": permanent_ok, "missing": missing, "extra": extra,
@@ -3334,7 +3740,9 @@ def rules_check(text: str, slug: str, home: str) -> dict[str, Any]:
 
 
 def rules_install(text: str, slug: str, home: str) -> str:
-    """Replace the live section with the rendered one, or append it when absent."""
+    """Replace the live section with the rendered one, or append it when absent. Every other roadmap's line
+    already in the section is kept, after this roadmap's own; with two or more roadmap lines the section ends
+    with `TEAM_RULE_LINE`. With one roadmap the result is the rendered section alone, as before."""
     section = rules_render(slug, home)
     span = rules_find(text)
     if span is None:
@@ -3343,16 +3751,32 @@ def rules_install(text: str, slug: str, home: str) -> str:
     lines = text.splitlines()
     before = lines[:span[0]]
     after = lines[span[1]:]
-    rebuilt = before + section.rstrip("\n").splitlines() + ([""] if after and after[0].strip() else []) + after
+    others = [line.rstrip() for line in lines[span[0] + 1:span[1]] if _roadmap_line_slug(line) not in (None, slug)]
+    own = section.rstrip("\n").splitlines()
+    if others:
+        at = next((n + 1 for n, line in enumerate(own) if _roadmap_line_slug(line) == slug), len(own))
+        own = own[:at] + list(dict.fromkeys(others)) + own[at:] + [TEAM_RULE_LINE]
+    rebuilt = before + own + ([""] if after and after[0].strip() else []) + after
     return "\n".join(rebuilt).rstrip("\n") + "\n"
 
 
-def rules_retire(text: str) -> str:
-    """Keep the heading and the (permanent) lines; drop the roadmap-specific ones."""
+def rules_retire(text: str, slug: str | None = None) -> str:
+    """Remove the roadmap `slug`'s line. While another roadmap's line remains, nothing else changes, except
+    that `TEAM_RULE_LINE` goes when one roadmap line is left. When none remains (or `slug` is None): keep
+    the heading and the (permanent) lines, and drop the roadmap-specific ones."""
     span = rules_find(text)
     if span is None:
         return text
     lines = text.splitlines()
+    if slug is not None:
+        inside = range(span[0] + 1, span[1])
+        left = [n for n in inside if _roadmap_line_slug(lines[n]) not in (None, slug)]
+        if left:
+            drop = {n for n in inside if _roadmap_line_slug(lines[n]) == slug}
+            if len(left) == 1:
+                drop |= {n for n in inside if lines[n].rstrip() == TEAM_RULE_LINE}
+            kept = [line for n, line in enumerate(lines) if n not in drop]
+            return "\n".join(kept).rstrip("\n") + "\n"
     section = [lines[span[0]]] + [
         line for line in lines[span[0] + 1:span[1]] if PERMANENT_MARK in line
     ]
@@ -3538,11 +3962,17 @@ def registry_mutate(fn: Callable[[list[dict[str, Any]]], list[dict[str, Any]]]) 
         os.close(fd)
 
 
-def registry_update(repo: str, slug: str, status: str, home: str, tune_round: int = 0) -> None:
-    entry = {
+def registry_update(repo: str, slug: str, status: str, home: str, tune_round: int = 0,
+                    taken_from: str | None = None) -> None:
+    """This installation's entry for `slug` in `repo`, written anew. `taken_from`: the owner id a takeover from
+    another machine took the roadmap from (`none` for a file without one), kept in the entry as `taken_from`
+    until the next write (`_takeover_unlanded`); no key otherwise."""
+    entry: dict[str, Any] = {
         "repo": repo, "slug": slug, "status": status, "home": home, "tune_round": int(tune_round),
         "updated": datetime.now().astimezone().isoformat(timespec="seconds"),
     }
+    if taken_from is not None:
+        entry["taken_from"] = taken_from
 
     def apply(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
         kept = [e for e in entries if (e.get("repo"), e.get("slug")) != (repo, slug)]
@@ -3555,17 +3985,104 @@ def registry_remove(repo: str, slug: str) -> None:
     registry_mutate(lambda entries: [e for e in entries if (e.get("repo"), e.get("slug")) != (repo, slug)])
 
 
-def track_roadmap(state: State, root: Path) -> None:
+def track_roadmap(state: State, root: Path, taken_from: str | None = None) -> None:
     """The marker and this machine's registry entry follow the header status (init and every
     `set header status=`). Only a git checkout's top folder is tracked; `released` is written
-    like any other status, and only `marker clear` removes either."""
+    like any other status, and only `marker clear` removes either. `taken_from`: given by a takeover
+    from another machine only (`registry_update`)."""
     if _marker_config(root) is None:
         return
     marker_write(state, root)
     registry_update(
         _main_repo_name(root), state.slug, state.header["status"], state.header["home"],
-        int(state.header.get("tune-round") or 0),
+        int(state.header.get("tune-round") or 0), taken_from,
     )
+
+
+# --------------------------------------------------------------------------
+# takeover: this installation becomes a roadmap's owner (/roadmap:takeover)
+# --------------------------------------------------------------------------
+
+# the values only the machine that ran a roadmap can use: a takeover from another machine empties them
+MACHINE_HEADER_KEYS: tuple[str, ...] = ("integration-worktree", "setup-env-source", "board-url", "board-pid")
+MACHINE_SLICE_COLUMNS: tuple[str, ...] = ("worktree", "port", "lead-id")
+TAKEOVER_NEWER = "update the plugin: roadmap {slug} was written by a newer version"
+TAKEOVER_SPANS = "roadmap {slug} spans repositories: takeover is not supported for it yet"
+
+
+def takeover(root: Path, slug: str, created_home: bool) -> dict[str, Any]:
+    """`takeover <slug>`, run from the new home `root` on the trunk after a pull: this installation becomes the
+    owner of the roadmap `slug`. On the machine that holds the home, after its id was lost, only the owner changes,
+    and every worktree, port and lead id stays. That machine is told by four facts read before anything is written:
+    the file's `home` is `root`, this clone's marker names `slug`, the roadmap was not taken from this installation
+    (`moved_from_here`), and the marker and the registry entry are not those of a takeover from another machine that
+    has not landed (`_takeover_unlanded`: the skill undid its commit). A path alone never tells it: two machines can
+    hold one checkout path. Any other takeover is one from another machine: the home moves to `root`, `home-created`
+    records `created_home`, and the old machine's values (`MACHINE_HEADER_KEYS`, `MACHINE_SLICE_COLUMNS`, a slice's
+    pause) are emptied. Both switch a standing go off (`go off`: it was given for the old machine's run), then append
+    `takeover: from <old id> to <new id>` (`none` for a file from before the owner key), save with `takeover=True`
+    and track the roadmap here; a takeover from another machine records in the registry entry whom it took the
+    roadmap from (`taken_from`). It neither commits nor pushes. When the old machine pushes a change before the
+    takeover commit lands, `trunk push` replays the commit, keeps the values it wrote here and switches off again a
+    go the old machine switched on, a stale one included (`_keep_takers_values`). Refused, the file unchanged: no
+    file for `slug` here, a file this version cannot parse, a roadmap already mine, a released one, one with a Repos
+    row, while this installation already runs another open roadmap here, and in a checkout that is not on the trunk
+    (the one `trunk push` resolves): its commit would land on that branch and the push would send nothing."""
+    path = root / STATE_DIR / f"{validate_id(slug)}.md"
+    main_branch = gs.detect_main_branch(root)
+    trunk = gs.detect_trunk(root, main_branch)["trunk"] or main_branch
+    branch = gs.current_branch(root)
+    if trunk and branch != trunk:
+        raise RoadmapError(f"takeover runs on the trunk {trunk}: this checkout is on {branch or 'a detached HEAD'}")
+    if not path.is_file():
+        raise RoadmapError(f"no roadmap {slug} here: no file {STATE_DIR}/{slug}.md in {root.as_posix()}; pull the trunk first")
+    text = path.read_text(encoding="utf-8-sig")
+    try:
+        state = parse_state(text, str(path))
+    except RoadmapError:
+        raise RoadmapError(TAKEOVER_NEWER.format(slug=slug)) from None
+    state.path = path
+    state.log_base = _raw_log_lines(state.sections.get("Log", ""))
+    old_id, old_label = owner_of(state)
+    old_home = state.header.get("home", "")
+    # read before anything is written: `track_roadmap` below rewrites the marker
+    marker = marker_read(root)
+    lost_here = (
+        bool(old_home) and Path(old_home).is_dir() and gs._same_path(Path(old_home), root)
+        and marker is not None and marker["slug"] == slug and moved_from_here(root, slug) is None
+        and not _takeover_unlanded(root, slug, old_id)
+    )
+    if owns(old_id, old_home, slug, root, closed=state.header["status"] == "released"):
+        raise RoadmapError(f"roadmap {slug} is already yours: there is nothing to take over")
+    if state.header["status"] == "released":
+        raise RoadmapError(f"roadmap {slug} is released: there is nothing to take over")
+    if state.repos:
+        raise RoadmapError(TAKEOVER_SPANS.format(slug=slug))
+    others = [item["slug"] for item in local_roadmaps(root) if item["mine"] and item["open"] and item["slug"] != slug]
+    if others:
+        raise RoadmapError(
+            f"this installation already runs roadmap {others[0]} here: close it before you take over roadmap {slug}"
+        )
+    new_id = installation_id()
+    state.header["owner"] = f"{new_id} {owner_label(root)}"
+    if not lost_here:
+        state.header["home"] = root.resolve().as_posix()
+        state.header["home-created"] = "yes" if created_home else "no"
+        for key in MACHINE_HEADER_KEYS:
+            state.header[key] = ""
+        for row in state.slices:
+            for column in MACHINE_SLICE_COLUMNS:
+                row[column] = ""
+            if pause_of(row["blocked"]) is not None:  # a pause waits for a lead of the old machine: dispatched here
+                row["blocked"] = ""
+    go_off(state)  # a standing go was given for the old machine's run: `go: off` when its last go line says on
+    append_log(state, f"takeover: from {old_id or 'none'} to {new_id}")
+    save_state(state, takeover=True)
+    track_roadmap(state, root, None if lost_here else old_id or "none")
+    return {
+        "slug": slug, "from": owner_name(old_id, old_label), "status": state.header["status"],
+        "home": state.header["home"],
+    }
 
 
 NO_ROADMAP = "no open roadmap in this repository"
@@ -3575,7 +4092,7 @@ def _trunk_copy_released(root: Path, slug: str) -> bool:
     """True when the trunk is not main and `origin/<trunk>`'s copy of the state file reads
     `released`: the close commit lands on the trunk only, so main's copy reads `merged` until
     the next release. Offline: it reads the remote ref as it stands, and a `git fetch`
-    refreshes what it sees. Any failure to read or parse that copy is False."""
+    refreshes what it sees. The copy is sketched, never parsed; any failure to read it is False."""
     try:
         main_branch = gs.detect_main_branch(root)
         trunk = gs.detect_trunk(root, main_branch)["trunk"]
@@ -3585,10 +4102,101 @@ def _trunk_copy_released(root: Path, slug: str) -> bool:
         text = gs._git_out(["show", ref], root)
         if text is None:
             return False
-        text = text.removeprefix("﻿")  # as load_state's utf-8-sig: a PowerShell Out-File BOM
-        return parse_state(text, f"origin/{trunk}:{STATE_DIR}/{slug}.md").header["status"] == "released"
+        copy = sketch_roadmap(text, slug)  # read as a teammate's file would be: never parse_state
+        return copy["status"] == "released" and not copy["unreadable"]
     except (RoadmapError, gs.GitStateError, OSError, ValueError, KeyError):
         return False
+
+
+def origin_roadmaps(root: Path, trunk: str) -> list[dict[str, Any]]:
+    """Every state file of `origin/<trunk>`, sketched (see `sketch_roadmap`); none when the ref is missing."""
+    ref = f"refs/remotes/origin/{trunk}"
+    try:
+        if not gs._ref_exists(ref, root):
+            return []
+        listed = gs._git_out(["ls-tree", "--name-only", ref, f"{STATE_DIR}/"], root) or ""
+        sketches = []
+        for name in listed.splitlines():
+            slug = PurePosixPath(name).stem
+            if not is_state_name(name) or not ID_RE.match(slug):
+                continue
+            text = gs._git_out(["show", f"{ref}:{name}"], root)
+            if text is not None:
+                sketches.append(sketch_roadmap(text, slug))
+        return sketches
+    except (gs.GitStateError, OSError):
+        return []
+
+
+def _sketch_is_mine(sketch: dict[str, Any], root: Path) -> bool:
+    """A sketch naming an owner is mine when the id is this installation's. One without the key (from
+    before it) is a teammate's unless this checkout's copy of the same slug is mine by `owns`."""
+    if sketch["owner_id"]:
+        return owns(sketch["owner_id"], sketch["home"], sketch["slug"], root)
+    local = root / STATE_DIR / f"{sketch['slug']}.md"
+    try:
+        mine = sketch_roadmap(local.read_text(encoding="utf-8-sig"), sketch["slug"]) if local.is_file() else None
+    except (OSError, ValueError):
+        mine = None
+    return mine is not None and owns(mine["owner_id"], mine["home"], mine["slug"], root, closed=mine["status"] == "released")
+
+
+def _teammates_on(root: Path, branch: str | None, main_branch: str | None) -> list[dict[str, Any]]:
+    """The roadmaps of `origin/<branch>` this installation does not own. Read from the main branch while
+    `origin/dev` exists, a roadmap whose dev copy reads `released` is left out: main's copy reads `merged`
+    until the next release."""
+    if not branch:
+        return []
+    found = [sketch for sketch in origin_roadmaps(root, branch) if not _sketch_is_mine(sketch, root)]
+    if branch == main_branch and branch != "dev" and found:
+        closed = {sketch["slug"] for sketch in origin_roadmaps(root, "dev") if sketch["status"] == "released"}
+        found = [sketch for sketch in found if sketch["slug"] not in closed]
+    return found
+
+
+def _holds_open(sketches: list[dict[str, Any]]) -> bool:
+    return any(sketch["open"] for sketch in sketches)
+
+
+def teammate_roadmaps(root: Path, trunk: str | None = None, fetch: bool = False) -> dict[str, Any]:
+    """The roadmaps on origin that this installation does not own, read with `sketch_roadmap`, and
+    `ids`, every slice id of the open ones. The branch read: `trunk`, else the configured trunk, else
+    `dev` when `origin/dev` holds an open teammate's roadmap, else the main branch; `trunk` in the
+    payload is that branch when it holds an open one. With a trunk given or configured, `other_trunk`
+    is the other of `dev` and the main branch when it holds an open one, and `other_roadmaps` the open
+    roadmaps there, read the same way (empty otherwise). `fetch`: a `git fetch` first, whose failure
+    leaves the refs already here."""
+    payload: dict[str, Any] = {"trunk": None, "other_trunk": None, "roadmaps": [], "ids": [], "other_roadmaps": []}
+    try:
+        if not gs.has_origin(root):
+            return payload
+        if fetch:
+            fetch_origin(root)
+        main_branch = gs.detect_main_branch(root)
+        if trunk is None:
+            detected = gs.detect_trunk(root, main_branch)
+            trunk = detected["trunk"] if detected["configured"] else None
+    except (gs.GitStateError, OSError):
+        return payload
+    if trunk:
+        chosen, listed = trunk, _teammates_on(root, trunk, main_branch)
+        others = [name for name in dict.fromkeys(("dev", main_branch)) if name and name != trunk]
+        for name in others:
+            on_other = _teammates_on(root, name, main_branch)
+            if _holds_open(on_other):
+                payload["other_trunk"] = name
+                payload["other_roadmaps"] = [sketch for sketch in on_other if sketch["open"]]
+                break
+    else:
+        on_dev = _teammates_on(root, "dev", main_branch)
+        if _holds_open(on_dev):
+            chosen, listed = "dev", on_dev
+        else:
+            chosen, listed = main_branch, _teammates_on(root, main_branch, main_branch)
+    payload["trunk"] = chosen if _holds_open(listed) else None
+    payload["roadmaps"] = listed
+    payload["ids"] = [row["id"] for sketch in listed if sketch["open"] for row in sketch["slices"]]
+    return payload
 
 
 def locate_roadmap(cwd: Path, slug: str | None = None) -> dict[str, Any]:
@@ -3596,9 +4204,20 @@ def locate_roadmap(cwd: Path, slug: str | None = None) -> dict[str, Any]:
     the state file in this checkout. Home need not exist (`home_ok` false). A marker that reads
     `released` is a close that stopped before `marker clear`: `/roadmap:done` resumes it.
     Without a marker, a local file that is not `released` yields to the trunk's copy when that
-    copy reads `released` (see `_trunk_copy_released`)."""
+    copy reads `released` (see `_trunk_copy_released`). A roadmap that origin's trunk says was taken over
+    (`taken_over_here`, no fetch) is refused with `TAKEN_OVER`, and the marker that named it is cleared; once
+    it is cleared, the roadmap is no longer this checkout's: `NO_ROADMAP` (or `TAKEN_OVER` for its slug). Otherwise
+    a marker written by a takeover from another machine that has not landed (`_takeover_unlanded`, read against the
+    state file the marker points at) is passed over, never cleared: the checkout is read as if it had none."""
     root = _root(cwd)
     marker = marker_read(root)
+    if marker is not None:
+        owner = taken_over_here(marker["slug"], root) or moved_from_here(root, marker["slug"])
+        if owner is not None:
+            marker_clear(root, marker["slug"])
+            raise RoadmapError(TAKEN_OVER.format(slug=marker["slug"], label=owner_name(*owner)))
+        if _takeover_unlanded(root, marker["slug"], _marked_owner_id(root, marker)):
+            marker = None
     state: State | None = None
     if marker is not None:
         home = marker["home"]
@@ -3610,11 +4229,17 @@ def locate_roadmap(cwd: Path, slug: str | None = None) -> dict[str, Any]:
                 state = None
         found_slug, status = marker["slug"], marker["status"]
     else:
-        folder = root / STATE_DIR
-        files = state_files(folder)
-        if not files or (len(files) > 1 and all(_file_status(path) == "released" for path in files)):
+        local = local_roadmaps(root)
+        if not local or (len(local) > 1 and all(item["status"] == "released" for item in local)):
+            raise RoadmapError(NO_ROADMAP)
+        if slug is None and not any(item["mine"] for item in local):  # only teammates' roadmaps here
             raise RoadmapError(NO_ROADMAP)
         state = load_state(root, slug)
+        owner = taken_over_here(state.slug, root)
+        if owner is not None:
+            if slug is None:
+                raise RoadmapError(NO_ROADMAP)
+            raise RoadmapError(TAKEN_OVER.format(slug=state.slug, label=owner_name(*owner)))
         found_slug, status, home = state.slug, state.header["status"], state.header["home"]
         if status != "released" and _trunk_copy_released(root, found_slug):
             status = state.header["status"] = "released"  # in memory only: the file stays as it is
@@ -3646,7 +4271,81 @@ def locate_roadmap(cwd: Path, slug: str | None = None) -> dict[str, Any]:
         # the close commit is pushed, the release merge is not: /roadmap:done resumes at step 4's merge
         **release_pending_facts(root, status),
         "registry_elsewhere": [entry for entry in registry_list() if entry.get("repo") != this_repo],
+        "teammates": open_teammates(root),
     }
+
+
+def refuse_teammates_ids(root: Path, ids: list[str]) -> None:
+    """`init`: a slice id an open teammate's roadmap on origin uses is refused (no fetch)."""
+    for item in teammate_roadmaps(root)["roadmaps"]:
+        if not item["open"]:
+            continue
+        for row in item["slices"]:
+            if row["id"] in ids:
+                raise RoadmapError(
+                    f"slice id {row['id']} is used by roadmap {item['slug']}"
+                    f" ({owner_name(item['owner_id'], item['owner_label'])}): choose another"
+                )
+
+
+def open_teammates(root: Path) -> list[dict[str, str]]:
+    """`{slug, status, owner_label}` of each open roadmap on origin that another installation owns
+    (`teammate_roadmaps`, no fetch); the label falls back as in `owner_name`."""
+    return [
+        {"slug": item["slug"], "status": item["status"],
+         "owner_label": owner_name(item["owner_id"], item["owner_label"])}
+        for item in teammate_roadmaps(root)["roadmaps"] if item["open"]
+    ]
+
+
+def _marked_owner_id(root: Path, marker: dict[str, str]) -> str | None:
+    """The owner id of the state file the marker names, read at the marker's home, else in this checkout, sketched;
+    None when neither holds it or it cannot be read."""
+    for folder in (Path(marker["home"]), root):
+        path = folder / STATE_DIR / f"{marker['slug']}.md"
+        if path.is_file():
+            try:
+                return sketch_roadmap(path.read_text(encoding="utf-8-sig"), marker["slug"])["owner_id"]
+            except (OSError, ValueError):
+                return None
+    return None
+
+
+def _marked_teammates_roadmap(root: Path) -> dict[str, Any] | None:
+    """The open roadmap this clone's marker names when its file names another installation's id: the id
+    was lost (the plugin's data folder removed) or the roadmap was taken over. Its sketch, else None."""
+    marker = marker_read(root)
+    if marker is None:
+        return None
+    for folder in (Path(marker["home"]), root):
+        path = folder / STATE_DIR / f"{marker['slug']}.md"
+        if path.is_file():
+            try:
+                sketch = sketch_roadmap(path.read_text(encoding="utf-8-sig"), marker["slug"])
+            except (OSError, ValueError):
+                return None
+            mine = not sketch["owner_id"] or sketch["owner_id"] == installation_id()
+            return None if mine or not sketch["open"] else sketch
+    return None
+
+
+def _unowned_here(root: Path) -> list[str]:
+    """The slugs of this checkout's open roadmaps, in file order, that are not this installation's (`owns`), whose
+    file names no owner (from before the owner key) and whose home is `root` itself. Two cases look the same on disk:
+    this person's own roadmap after the clone was rebuilt (a fresh clone at the same path, an empty data folder), and
+    a teammate's seen from the teammate's clone at the same path. A takeover from another machine that has not landed
+    here (`_takeover_unlanded`) is left out: that one is known to be a teammate's. So is one closed on origin while
+    this copy is not: its copy on `origin/dev` (as `_teammates_on` reads it) or on the trunk (`_trunk_copy_released`)
+    reads `released`."""
+    found = [
+        item["slug"] for item in local_roadmaps(root)
+        if item["open"] and not item["mine"] and not item["owner_id"] and item["home"]
+        and gs._same_path(Path(item["home"]), root) and not _takeover_unlanded(root, item["slug"], "")
+    ]
+    if not found:
+        return []
+    closed = {sketch["slug"] for sketch in origin_roadmaps(root, "dev") if sketch["status"] == "released"}
+    return [slug for slug in found if slug not in closed and not _trunk_copy_released(root, slug)]
 
 
 # --------------------------------------------------------------------------
@@ -3654,6 +4353,17 @@ def locate_roadmap(cwd: Path, slug: str | None = None) -> dict[str, Any]:
 # --------------------------------------------------------------------------
 
 NEXT_NO_ROADMAP = "No roadmap is open in this repository."
+NEXT_NONE_OF_YOURS = "No roadmap of yours is open here. Open: {open}."
+NEXT_LOST_ID = (
+    "Roadmap {slug} is recorded for another installation ({label}), but its home ({home}) is on this machine."
+    " After the plugin was installed again: /roadmap:takeover {slug}."
+)
+NEXT_NO_OWNER = ("Roadmap {slug} is open in this checkout ({folder}), but its file names no owner:"
+                 " it can be yours or a teammate's.")
+NEXT_NO_OWNER_TODO = (
+    "If you started it on this machine: type /roadmap:takeover {slug} in {folder}.",
+    "If it is a teammate's: leave it. Type /roadmap:intake in {folder} to start your own.",
+)
 NEXT_NO_REPO = "This folder is not inside a git repository."
 NEXT_MAYBE_LIVE = "A run may still be working on it in another session."
 NEXT_MAYBE_LIVE_TODO = ("Look at the other terminal first; /roadmap:status shows what the run is doing."
@@ -3770,7 +4480,13 @@ def next_brief(cwd: Path, slug: str | None = None) -> dict[str, Any]:
     /roadmap:run also unattended). `next` cannot see another session's leads, so every building
     slice is orphaned here: the run counts as `interrupted` only when each building slice has
     also gone quiet (`_gone_quiet`); while one still shows a fresh sign of life, `maybe_live`
-    says a run may still be working in another session, and there is no resume and no go."""
+    says a run may still be working in another session, and there is no resume and no go. A roadmap this
+    clone's marker names but another installation owns, with its home on this machine, is pointed at
+    /roadmap:takeover (`NEXT_LOST_ID`) only when it was not taken from this installation (`moved_from_here`) and the
+    marker is not that of a takeover from this machine that has not landed (`_takeover_unlanded`); either reads as a
+    teammate's, and `next` points at /roadmap:intake. With no roadmap of this installation's found, a roadmap of this
+    checkout whose file names no owner and whose home is this checkout (`_unowned_here`) gets both ways on
+    (`NEXT_NO_OWNER`): /roadmap:takeover if it is this person's, /roadmap:intake if it is a teammate's; no `next`."""
     mode = doctor.check_permission_mode()  # doctor's own reading: one definition of unattended
     brief: dict[str, Any] = {
         "where": "", "todo": [], "next": None, "board": {"url": None, "alive": False, "offer": False},
@@ -3785,15 +4501,31 @@ def next_brief(cwd: Path, slug: str | None = None) -> dict[str, Any]:
         brief["where"] = NEXT_NO_REPO
         brief["todo"] = ["Start Claude Code in your project's folder, then type /roadmap:next there."]
         return brief
+    lost = _marked_teammates_roadmap(session)
+    # never run, recreate or resume another's roadmap; one taken from this installation is not offered back
+    if (lost is not None and Path(lost["home"]).is_dir() and moved_from_here(session, lost["slug"]) is None
+            and not _takeover_unlanded(session, lost["slug"], lost["owner_id"])):
+        brief["where"] = NEXT_LOST_ID.format(
+            slug=lost["slug"], label=owner_name(lost["owner_id"], lost["owner_label"]), home=lost["home"],
+        )
+        return brief
     try:
-        found: dict[str, Any] | None = locate_roadmap(session, slug)
+        found: dict[str, Any] | None = None if lost is not None else locate_roadmap(session, slug)
     except RoadmapError as exc:
         if str(exc) != NO_ROADMAP:
             raise
         found = None
     home_created = False
-    if found is None:
-        brief["where"] = NEXT_NO_ROADMAP
+    unowned = _unowned_here(session) if found is None else []
+    if unowned:  # the first only: a takeover refuses a second roadmap while this installation runs one here
+        folder = session.as_posix()
+        brief["where"] = NEXT_NO_OWNER.format(slug=unowned[0], folder=folder)
+        brief["todo"] = [line.format(slug=unowned[0], folder=folder) for line in NEXT_NO_OWNER_TODO]
+    elif found is None:
+        teammates = open_teammates(session)
+        brief["where"] = NEXT_NONE_OF_YOURS.format(open="; ".join(
+            f"{item['slug']} ({item['owner_label']}, {status_words(item['status'])})" for item in teammates
+        )) if teammates else NEXT_NO_ROADMAP
         brief["next"] = {"command": "/roadmap:intake", "folder": session.as_posix()}
     elif found["status"] == "released" and not found["close_incomplete"]:
         brief["where"] = f"Roadmap {found['slug']} is closed. {NEXT_NO_ROADMAP}"
@@ -5222,8 +5954,9 @@ def _cmd(*argv: str) -> str:
     return " ".join(shlex.quote(arg) for arg in argv)
 
 
-# the script's own command a fix may run (the `wave_planned` fix), after the interpreter and path
-OWN_FIX_ARGS: tuple[tuple[str, ...], ...] = (("set", "header", "status=planning"),)
+# the script's own commands a fix may run (the `wave_planned` fix, the trunk's `trunk push`), after the
+# interpreter and path
+OWN_FIX_ARGS: tuple[tuple[str, ...], ...] = (("set", "header", "status=planning"), ("trunk", "push"))
 # a model id as the orchestrator's system prompt names it: one token, no space and no quote
 MODEL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\[\]-]*")
 
@@ -5258,7 +5991,7 @@ def unsafe_fix_reason(command: str) -> str | None:
     `git switch <branch>`, `git pull --ff-only`, `git fetch <remote> <refspec>...` and
     `git push <remote> <refspec>...` without options or a `+`/`:`-leading refspec,
     `git merge [--no-edit] [--no-ff] [-m <message>] <ref>`, and this script's own
-    `set header status=planning` or `compact-window write --model <id>` run by this interpreter.
+    `set header status=planning`, `trunk push` or `compact-window write --model <id>` run by this interpreter.
     Anything else is refused: another
     program or subcommand, any git global option before the subcommand, any other flag."""
     try:
@@ -5358,9 +6091,10 @@ def _bookkeeping_commit(sha: str, subject: str, slug: str, root: Path) -> bool:
 
 def trunk_sync_fix(root: Path, trunk: str, slug: str, on_trunk: bool) -> dict[str, Any]:
     """The fix for a local trunk that is not origin's: a fast-forward when only behind; a push
-    when only ahead (auto when every unpushed commit is bookkeeping, else ask with the
-    subjects); a merge of origin's trunk and a push when diverged (ask; user while home is on
-    another branch)."""
+    when only ahead (auto with `trunk push` when every unpushed commit is bookkeeping, else ask
+    with the subjects); when diverged, `trunk push`, which replays the bookkeeping commits onto
+    origin's trunk (auto), or else a merge of origin's trunk and a push (ask); user while home
+    is on another branch."""
     remote = f"refs/remotes/origin/{trunk}"
     if not gs._ref_exists(remote, root):
         return make_fix("user", [], root, f"origin/{trunk} does not exist: push {trunk} once by hand")
@@ -5378,16 +6112,524 @@ def trunk_sync_fix(root: Path, trunk: str, slug: str, on_trunk: bool) -> dict[st
         # fetch into the current branch, so the checked-out trunk is pulled instead
         commands = [_cmd("git", "pull", "--ff-only")] if on_trunk else [_cmd("git", "fetch", "origin", f"{trunk}:{trunk}")]
         return make_fix("auto", commands, root, f"behind origin/{trunk} by {behind}, nothing unpushed: a fast-forward")
+    bookkeeping = all(_bookkeeping_commit(sha, subject, slug, root) for sha, subject in commits)
+    own_push = [_cmd(Path(sys.executable).as_posix(), SCRIPT_PATH.as_posix(), "trunk", "push")]
     if ahead and not behind:
-        push = [_cmd("git", "push", "origin", f"{trunk}:{trunk}")]
-        if all(_bookkeeping_commit(sha, subject, slug, root) for sha, subject in commits):
-            return make_fix("auto", push, root, f"{ahead} unpushed commits, each roadmap bookkeeping: push them")
-        return make_fix("ask", push, root, f"{ahead} unpushed commits on {trunk}: {listed}")
+        if bookkeeping:
+            return make_fix("auto", own_push, root, f"{ahead} unpushed commits, each roadmap bookkeeping: push them")
+        return make_fix("ask", [_cmd("git", "push", "origin", f"{trunk}:{trunk}")], root,
+                        f"{ahead} unpushed commits on {trunk}: {listed}")
     note = f"{trunk} diverged from origin/{trunk}: ahead {ahead} ({listed}), behind {behind}"
     if not on_trunk:
         return make_fix("user", [], root, f"{note}; switch home to {trunk} first")
+    if bookkeeping:
+        return make_fix("auto", own_push, root, f"{note}: each roadmap bookkeeping, replayed onto origin/{trunk}, then pushed")
     commands = [_cmd("git", "merge", "--no-edit", f"origin/{trunk}"), _cmd("git", "push", "origin", f"{trunk}:{trunk}")]
     return make_fix("ask", commands, root, f"{note}: merges origin/{trunk} into {trunk}, then pushes")
+
+
+# --------------------------------------------------------------------------
+# trunk push: the one push of the trunk, with a replay when another machine pushed first
+# --------------------------------------------------------------------------
+
+# the files two machines both append to: a replay keeps both sides' lines (git's union merge)
+UNION_PATHS: tuple[str, ...] = ("TODOS.md", *CHANGELOG_NAMES, f"{WIKI_DIR}/index.md", f"{WIKI_DIR}/log.md")
+PUSH_ATTEMPTS = 3
+TAKEN_OVER = "roadmap {slug} was taken over by {label}: this machine no longer runs it"
+# fetch, rebase and push reach the network or rewrite the tree: git's default 30 seconds is too short
+TRUNK_PUSH_TIMEOUT_S = 300
+
+
+def _unpushed(root: Path, trunk: str) -> list[tuple[str, str, int]]:
+    """`(sha, subject, parent count)` of each commit of `origin/<trunk>..<trunk>`, newest first."""
+    out = gs._git_out(
+        ["log", "--format=%H %P%x09%s", f"refs/remotes/origin/{trunk}..refs/heads/{trunk}"], root,
+    )
+    if out is None:
+        raise RoadmapError(f"cannot list the unpushed commits of the trunk {trunk}")
+    commits = []
+    for line in out.splitlines():
+        if line.strip():
+            shas, _, subject = line.partition("\t")
+            sha, *parents = shas.split()
+            commits.append((sha, subject, len(parents)))
+    return commits
+
+
+def _teammates_file_in(sha: str, slug: str, root: Path) -> str | None:
+    """The slug of another roadmap whose state file or `.you.md` file the commit `sha` changes, else None.
+    A merge lists no path (git's default for a merge), so it is never refused here."""
+    out = gs._git_out(["diff-tree", "--no-commit-id", "--name-only", "-r", "--root", "-z", sha], root)
+    for path in (out or "").split("\0"):
+        folder, _, name = path.rpartition("/")
+        if folder != STATE_DIR:
+            continue
+        other = name[: -len(YOU_SUFFIX)] if name.endswith(YOU_SUFFIX) else name[:-3] if name.endswith(".md") else ""
+        if other and other != slug and ID_RE.match(other):
+            return other
+    return None
+
+
+def _owner_at(root: Path, rev: str, slug: str) -> tuple[str, str] | None:
+    """`(id, label)` of the owner in the copy of the state file `slug` at `rev`, read as a sketch; None
+    when that copy cannot be read."""
+    text = gs._git_out(["show", f"{rev}:{STATE_DIR}/{slug}.md"], root)
+    if text is None:
+        return None
+    sketch = sketch_roadmap(text, slug)
+    return sketch["owner_id"], sketch["owner_label"]
+
+
+def taken_over(root: Path, trunk: str, slug: str) -> tuple[str, str] | None:
+    """The owner `(id, label)` that `origin/<trunk>`'s copy of the state file `slug` names, when that id is
+    neither this installation's nor the one in the copy at the merge base of `<trunk>` and `origin/<trunk>`;
+    else None, and None when a copy cannot be read. The machine that is taking a roadmap over is never told:
+    until its own push lands, origin names the old owner, as the base does. It does not fetch."""
+    try:
+        base = gs._git_out(["merge-base", f"refs/heads/{trunk}", f"refs/remotes/origin/{trunk}"], root)
+        if not base:
+            return None
+        theirs = _owner_at(root, f"refs/remotes/origin/{trunk}", slug)
+        before = _owner_at(root, base, slug)
+    except (gs.GitStateError, OSError, ValueError):
+        return None
+    if theirs is None or before is None or not theirs[0]:
+        return None
+    if theirs[0] in (installation_id(), before[0]):
+        return None
+    return theirs
+
+
+def _replays_takeover(root: Path, trunk: str, slug: str, base: str) -> bool:
+    """The trunk's unpushed commits take the roadmap `slug` over: its state file is at the merge base `base`, the
+    trunk's copy names this installation as owner, and the base's copy names another id (an empty one included: a
+    file from before the owner key). A new roadmap and an ordinary push do not. Any failure to read a copy is False."""
+    try:
+        before = _owner_at(root, base, slug)
+        mine = _owner_at(root, f"refs/heads/{trunk}", slug)
+        return before is not None and mine is not None and mine[0] == installation_id() and before[0] != mine[0]
+    except (RoadmapError, gs.GitStateError, OSError, ValueError):
+        return False
+
+
+def _git_in_english(args: list[str], cwd: Path, timeout: int) -> subprocess.CompletedProcess[str]:
+    """`gs._git` with git's messages in English, for a caller that reads them (`rejected]`): the locale is
+    pinned in this one call's environment, never in the process's own."""
+    english = {**os.environ, "LC_ALL": "C", "LANGUAGE": "C"}
+    try:
+        return subprocess.run(
+            ["git", *args], capture_output=True, encoding="utf-8", errors="replace", cwd=str(cwd),
+            timeout=timeout, env=english,
+        )
+    except FileNotFoundError as exc:
+        raise gs.GitStateError("executable not found: git") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise gs.GitStateError(f"git timed out after {timeout}s: {' '.join(args)}") from exc
+    except OSError as exc:
+        raise gs.GitStateError(f"failed to run git: {exc}") from exc
+
+
+def _push_trunk(root: Path, trunk: str) -> subprocess.CompletedProcess[str]:
+    """The script's one push of the trunk: a plain fast-forward of `origin/<trunk>`, never forced. Git's
+    messages come in English: whether origin refused it is read from them."""
+    return _git_in_english(["push", "origin", f"{trunk}:{trunk}"], root, TRUNK_PUSH_TIMEOUT_S)
+
+
+def _rebasing(root: Path) -> bool:
+    """A rebase is in progress in the checkout `root`."""
+    for name in ("rebase-merge", "rebase-apply"):
+        found = gs._git_out(["rev-parse", "--git-path", name], root)
+        if found and (Path(found) if Path(found).is_absolute() else root / found).exists():
+            return True
+    return False
+
+
+def _first_line(text: str) -> str:
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    return next((line for line in lines if line.lower().startswith(("error", "fatal"))), lines[0] if lines else "")
+
+
+# git's progress lines, which a remote also sends on `remote:` lines and which never say why a push failed
+PROGRESS_RE = re.compile(r"^(?:Counting|Compressing|Writing|Resolving|Enumerating|Total|Delta|Processing)\b")
+
+
+def _push_reason(stderr: str) -> str:
+    """The line of a refused push's stderr that says why: a `remote: error` line, else the remote's last
+    other message line (a hook's own words), else the `! [remote rejected]` or `! [rejected]` line."""
+    lines = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
+    remote = [line for line in lines if line.startswith("remote:")
+              and line[len("remote:"):].strip() and not PROGRESS_RE.match(line[len("remote:"):].strip())]
+    errors = [line for line in remote if line[len("remote:"):].strip().lower().startswith("error")]
+    rejected = [line for line in lines if "rejected]" in line]
+    return (errors or remote[-1:] or rejected or [_first_line(stderr)])[0]
+
+
+def _changed_paths(args: list[str], root: Path) -> list[str]:
+    out = gs._git_out([*args, "--name-only", "--no-renames", "-z"], root)
+    return [path for path in (out or "").split("\0") if path]
+
+
+def _replay(root: Path, trunk: str, slug: str, refused: str) -> int:
+    """After a rejected push, under the state file's lock: fetch, check, and rebase this machine's unpushed
+    commits onto `origin/<trunk>`, keeping local changes (`--autostash`) and both sides' lines of
+    `UNION_PATHS`. Returns the number of commits rebased. When the fetch brought nothing (origin refused
+    the push without moving: a protected trunk, a hook), the push fails at once with `refused`, git's
+    reason. A rebase that stops on conflicts goes on when each conflicted path is one the replay settles
+    and each is settled: this roadmap's own state file, when the text above its Log merges
+    (`_resolve_own_state_conflict`), and `CLAUDE.md` at the root, when the only conflict is its Roadmap
+    sessions section (`_resolve_rules_conflict`). When the commits take this roadmap over (`_replays_takeover`),
+    git never merges the text of its state file itself: the replay's attributes unset `merge` for it, so a commit
+    that changed it stops whenever origin changed it too, and `_resolve_own_state_conflict` settles it, the
+    taker's machine values kept. Any other rebase that stops is aborted, which puts the
+    branch, the index and the local changes back, a file already settled included. The error names every
+    conflicted path. Every refusal touches nothing."""
+    fetched = gs._git(["fetch", "origin"], root, timeout=TRUNK_PUSH_TIMEOUT_S)
+    if fetched.returncode != 0:
+        raise RoadmapError(f"cannot replay onto origin/{trunk}: git fetch origin failed: {_first_line(fetched.stderr)}")
+    owner = taken_over(root, trunk, slug)
+    if owner is not None:
+        raise RoadmapError(TAKEN_OVER.format(slug=slug, label=owner_name(*owner)))
+    if gs._git(["merge-base", "--is-ancestor", f"refs/remotes/origin/{trunk}", f"refs/heads/{trunk}"], root).returncode == 0:
+        raise RoadmapError(f"git push origin {trunk}:{trunk} failed: {refused}")
+    commits = _unpushed(root, trunk)
+    if any(parents > 1 for _, _, parents in commits):
+        raise RoadmapError(f"the trunk {trunk} holds an unpushed merge: push it by hand")
+    # a wiki compile commit is replayed as any other: a compile is not a pure rebuild (the pages are prose)
+    if gs.current_branch(root) != trunk:
+        raise RoadmapError(f"cannot replay onto origin/{trunk}: home ({root.as_posix()}) is not on the trunk {trunk}: switch to {trunk} first")
+    if _rebasing(root):
+        raise RoadmapError(f"cannot replay onto origin/{trunk}: a rebase is in progress in home ({root.as_posix()})")
+    base = gs._git_out(["merge-base", f"refs/heads/{trunk}", f"refs/remotes/origin/{trunk}"], root)
+    if not base:
+        raise RoadmapError(f"cannot replay onto origin/{trunk}: {trunk} and origin/{trunk} share no commit")
+    staged = _changed_paths(["diff", "--cached"], root)  # the autostash would put them back unstaged
+    if staged:
+        raise RoadmapError(f"cannot replay onto origin/{trunk}: {', '.join(staged)} are staged: commit or unstage them")
+    local = set(_changed_paths(["diff", "HEAD"], root))  # tracked files only: untracked ones are left out
+    met = sorted(local & set(_changed_paths(["diff", base, f"refs/remotes/origin/{trunk}"], root)))
+    if met:
+        raise RoadmapError(
+            f"cannot replay onto origin/{trunk}: {', '.join(met)} have local changes that the trunk also changed:"
+            " commit or stash them"
+        )
+    own = f"{STATE_DIR}/{slug}.md"
+    # a takeover: the old machine's values that git would merge in cleanly are put back by the settler below
+    takes_over = _replays_takeover(root, trunk, slug, base)
+    handle, name = tempfile.mkstemp(prefix="roadmap-union-", suffix=".attributes")
+    attributes = Path(name)
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as out:
+            out.write("".join(f"/{path} merge=union\n" for path in UNION_PATHS))
+            if takes_over:
+                out.write(f"/{own} -merge\n")
+        rebased = _rebase_trunk(root, trunk, attributes)
+        settlers: dict[str, Callable[[], bool]] = {
+            # both machines changed this roadmap's own state file (a takeover over the old owner's last bookkeeping):
+            # merged, the Log lines of both kept, and a taker's machine values kept
+            own: lambda: _resolve_own_state_conflict(root, own),
+            # both machines changed the Roadmap sessions section of CLAUDE.md (two roadmaps' `rules install`):
+            # origin's section, with this roadmap's change made again
+            RULES_FILE: lambda: _resolve_rules_conflict(root, slug),
+        }
+        while rebased.returncode != 0:
+            conflicted = _changed_paths(["diff", "--diff-filter=U"], root)
+            # in path order; a path the replay cannot settle stops it, and the abort puts back a file already settled
+            if conflicted and all(path in settlers and settlers[path]() for path in conflicted):
+                rebased = _continue_rebase(root, attributes)
+                continue
+            reason = f"conflict in {', '.join(conflicted)}" if conflicted else _first_line(rebased.stderr or rebased.stdout)
+            raise RoadmapError(f"cannot replay onto origin/{trunk}: {reason}")
+    finally:
+        try:
+            if _rebasing(root):
+                gs._git(["rebase", "--abort"], root, timeout=TRUNK_PUSH_TIMEOUT_S)
+        finally:
+            attributes.unlink(missing_ok=True)
+    return len(commits)
+
+
+LOG_HEADING = "## Log"
+
+
+def _stage_text(root: Path, stage: int, path: str) -> str | None:
+    """The file `path` as the index's conflict stage `stage` holds it, line ends made `\\n`; None when absent."""
+    proc = gs._git(["show", f":{stage}:{path}"], root)
+    return proc.stdout.replace("\r\n", "\n") if proc.returncode == 0 else None
+
+
+def _split_log(text: str) -> tuple[str, list[str]] | None:
+    """A state file's text before its `## Log` line, and the Log's lines; None without that line."""
+    lines = text.split("\n")
+    if LOG_HEADING not in lines:
+        return None
+    at = lines.index(LOG_HEADING)
+    return "\n".join(lines[:at]) + "\n", _raw_log_lines("\n".join(lines[at + 1:]))
+
+
+def _merge_above_log(root: Path, base: str, ours: str, theirs: str) -> str | None:
+    """`git merge-file` of three texts (the text above a state file's Log, or `CLAUDE.md` outside its Roadmap sessions
+    section): the merged text, or None on a conflict or a failure."""
+    with tempfile.TemporaryDirectory(prefix="roadmap-merge-") as folder:
+        paths = []
+        for name, text in (("ours", ours), ("base", base), ("theirs", theirs)):
+            path = Path(folder) / name
+            _write_text(path, text, "\n")
+            paths.append(str(path))
+        merged = gs._git(["merge-file", "-p", *paths], root)
+    return merged.stdout if merged.returncode == 0 else None
+
+
+def _keep_takers_values(text: str, replayed: str, path: str) -> str:
+    """The merged state file `text` with the taker's machine values put back from `replayed`, the replayed takeover
+    commit's copy: each `MACHINE_HEADER_KEYS` value and, in each slice row that copy has, each
+    `MACHINE_SLICE_COLUMNS` cell. A row it lacks (the old machine added the slice) gets empty ones. A pause in a
+    `blocked` cell that copy's row does not hold becomes that row's cell (empty for a row it lacks): a pause waits
+    for a lead of the old machine. A go whose last go line says on, a stale one included, is switched off
+    (`go_off`), as the takeover does: the old machine switched it on for its own run, and a stale one would come on
+    when the roadmap enters its section. Everything else stays as merged. `text` itself when nothing differs."""
+    merged, mine = parse_state(text, path), parse_state(replayed, path)
+    rows = {row["id"]: row for row in mine.slices}
+    changed = False
+    for key in MACHINE_HEADER_KEYS:
+        if key in merged.header and merged.header[key] != mine.header.get(key, ""):
+            merged.header[key], changed = mine.header.get(key, ""), True
+    for row in merged.slices:
+        own = rows.get(row["id"])
+        for column in MACHINE_SLICE_COLUMNS:
+            value = own[column] if own is not None else ""
+            if row[column] != value:
+                row[column], changed = value, True
+        blocked = own["blocked"] if own is not None else ""
+        if pause_of(row["blocked"]) is not None and row["blocked"] != blocked:
+            row["blocked"], changed = blocked, True
+    if go_off(merged)["was_on"]:
+        changed = True
+    return render_state(merged) if changed else text
+
+
+def _resolve_own_state_conflict(root: Path, path: str) -> bool:
+    """A replay stopped on this roadmap's own state file `path` because both sides changed it (a takeover
+    replayed over the old owner's last bookkeeping, or two sessions that wrote it): the text above `## Log` is
+    merged as git merges it, and the Log is origin's side's Log (stage 2), then the lines the replayed commit
+    added since the base (stage 3), in their order. When the replayed commit (stage 3) names this installation as
+    owner and the copy it was made on (stage 1) names another id, it is a takeover: the taker's machine values win
+    over what the merge brought from origin's side, and a go it brought, a stale one included, is switched off
+    (`_keep_takers_values`). Written and staged: True. A conflict
+    above the Log, a replayed Log that is not the base's followed by new lines, or a result the strict parser
+    refuses is left as it stands: False, and the caller aborts the replay."""
+    texts = [_stage_text(root, stage, path) for stage in (1, 2, 3)]
+    if any(text is None for text in texts):
+        return False
+    parts = [_split_log(text) for text in texts if text is not None]
+    if any(part is None for part in parts) or len(parts) != 3:
+        return False
+    (base_top, base_log), (up_top, up_log), (re_top, re_log) = (part for part in parts if part is not None)
+    if re_log[:len(base_log)] != base_log:
+        return False
+    top = _merge_above_log(root, base_top, up_top, re_top)
+    if top is None:
+        return False
+    log = [*up_log, *re_log[len(base_log):]]
+    text = top + LOG_HEADING + ("\n\n" + "\n".join(log) + "\n" if log else "\n")
+    base_text, replayed = texts[0] or "", texts[2] or ""
+    try:
+        slug = PurePosixPath(path).stem
+        taker = sketch_roadmap(replayed, slug)["owner_id"]
+        if taker == installation_id() and sketch_roadmap(base_text, slug)["owner_id"] != taker:
+            text = _keep_takers_values(text, replayed, path)
+        parse_state(text, path)
+    except RoadmapError:
+        return False
+    _write_text(root / path, text, "\n")
+    return gs._git(["add", "--", path], root).returncode == 0
+
+
+def _rules_block(text: str) -> tuple[list[str], list[str], list[str], list[str]] | None:
+    """`text`'s lines in four parts, for a replay: those before the Roadmap sessions section, the blank lines just
+    before it, the section, and those after it. Here the section is its heading and the lines directly under it, up
+    to the first blank line, the next `## ` heading or the end: what follows a blank line (the repo wiki's pointer
+    block) is text outside it. None without the section."""
+    span = rules_find(text)
+    if span is None:
+        return None
+    lines = text.splitlines()
+    start, end = span[0], span[0] + 1
+    while end < len(lines) and lines[end].strip() and not lines[end].startswith("## "):
+        end += 1
+    above = start
+    while above > 0 and not lines[above - 1].strip():
+        above -= 1
+    return lines[:above], lines[above:start], lines[start:end], lines[end:]
+
+
+def _rules_lines(text: str) -> list[str] | None:
+    """The lines of `text`'s Roadmap sessions section as `_rules_block` bounds it; None without the section."""
+    block = _rules_block(text)
+    return None if block is None else [line.rstrip() for line in block[2]]
+
+
+def _rules_generated(lines: list[str]) -> bool:
+    """Each line is one the rules commands write: the heading, a line of the template whatever its placeholders hold
+    (a teammate's worktrees path), a roadmap line or the team line."""
+    patterns = [
+        "".join(".+" if part.startswith("$") else re.escape(part) for part in re.split(r"(\$[A-Za-z_]+)", raw.rstrip()))
+        for raw in rules_template().splitlines()
+    ]
+    return all(line == RULES_HEADING or line == TEAM_RULE_LINE or _roadmap_line_slug(line) is not None
+               or any(re.fullmatch(pattern, line) for pattern in patterns) for line in lines)
+
+
+def _rules_home(line: str, slug: str) -> str | None:
+    """The home that `line`, the roadmap line of `slug`, names, read against the line the template renders; None
+    when `line` is not that line."""
+    mark = f"<home {secrets.token_hex(8)}>"
+    rendered = [part for part in rules_render(slug, mark).splitlines() if _roadmap_line_slug(part) == slug]
+    if len(rendered) != 1 or rendered[0].count(mark) != 1:
+        return None
+    prefix, _, suffix = rendered[0].partition(mark)
+    if not (line.startswith(prefix) and line.endswith(suffix)) or len(line) <= len(prefix) + len(suffix):
+        return None
+    return line[len(prefix):len(line) - len(suffix)]
+
+
+def _conflict_marker_count(text: str) -> int:
+    """The lines of `text` that read as a conflict marker of git's: exactly `=======`, or starting with `<<<<<<< `
+    or `>>>>>>> `. A project's own text may hold them (a heading underlined with seven `=`)."""
+    return sum(
+        1 for line in text.split("\n")
+        if line.rstrip("\r") == "=======" or line.startswith(("<<<<<<< ", ">>>>>>> "))
+    )
+
+
+def _resolve_rules_conflict(root: Path, slug: str) -> bool:
+    """A replay stopped on `CLAUDE.md` at the root. It is settled only when the conflict is in its Roadmap sessions
+    section alone, and the replayed commit did to that section what `rules install` or `rules retire` of `slug`
+    does. The section ends at its first blank line (`_rules_block`). The text outside it is merged as git merges it,
+    the section stood for by one line no file holds. The section is rebuilt on its own, so the rules functions never
+    see the text after it: origin's side's section (stage 2), with this roadmap's line installed again
+    (`rules_install`, the home read from the replayed line) or retired again (`rules_retire`), with the blank lines a
+    plain `rules install` leaves around it. A base that is missing (both sides added the file) is empty text.
+    Written with the file's line ends and staged: True. A conflict outside the section, a base with the section and
+    origin's side without it (a person removed it: the rules commands never remove the heading), a line in either
+    side's section that the rules commands do not write, a replayed section that is not what they make of the
+    base's (a hand edit), or a result with more conflict-marker lines than any of the three sides holds
+    (`_conflict_marker_count`) is left as it stands: False, and the caller aborts the replay."""
+    texts = [_stage_text(root, stage, RULES_FILE) for stage in (1, 2, 3)]
+    base, up, replayed = texts[0] or "", texts[1], texts[2]
+    if up is None or replayed is None:
+        return False
+    if _rules_block(base) is not None and _rules_block(up) is None:  # removed by hand: the rules never remove it
+        return False
+    replayed_lines = _rules_lines(replayed)
+    # a line the rules commands do not write, in either side's section, would be lost by the rebuild
+    if replayed_lines is None or not _rules_generated(replayed_lines + (_rules_lines(up) or [])):
+        return False
+    own = [line for line in replayed_lines if _roadmap_line_slug(line) == slug]
+    redo: Callable[[str], str]
+    if len(own) == 1:
+        home = _rules_home(own[0], slug)
+        if home is None:
+            return False
+        redo = lambda text: rules_install(text, slug, home)  # noqa: E731
+    elif not own and any(_roadmap_line_slug(line) == slug for line in _rules_lines(base) or []):
+        redo = lambda text: rules_retire(text, slug)  # noqa: E731
+    else:
+        return False
+    if _rules_lines(redo(base)) != replayed_lines:
+        return False
+    mark = f"<roadmap sessions section {secrets.token_hex(16)}>"
+    if any(mark in text for text in (base, up, replayed)):
+        return False
+    outside = []
+    for text in (base, up, replayed):
+        block = _rules_block(text)
+        lines = text.splitlines() if block is None else [*block[0], mark, *block[3]]
+        outside.append("".join(line + "\n" for line in lines))
+    merged = _merge_above_log(root, outside[0], outside[1], outside[2])
+    if merged is None:
+        return False
+    lines = merged.split("\n")
+    at = [n for n, line in enumerate(lines) if line == mark]
+    up_block = _rules_block(up)
+    if len(at) > 1 or (up_block is not None and len(at) != 1):
+        return False
+    if not at:  # no section on origin's side, nor in the merged text: `rules_install` appends it, as alone
+        text = redo(merged)
+    else:
+        head, tail = lines[:at[0]], lines[at[0] + 1:]
+        while head and not head[-1].strip():
+            head.pop()
+        section = redo("" if up_block is None else "".join(line + "\n" for line in up_block[2])).splitlines()
+        # the blank lines above as origin's side has them (one when it had no section), and one below before text
+        gap = up_block[1] if up_block is not None else [""]
+        above = gap if head and section else []
+        below = [""] if section and tail and tail[0].strip() else []
+        text = "\n".join(head + above + section + below + tail).rstrip("\n") + "\n"
+    final = [line for line in _rules_lines(text) or [] if _roadmap_line_slug(line) == slug]
+    if final != own:
+        return False
+    if _conflict_marker_count(text) > max(_conflict_marker_count(side) for side in (base, up, replayed)):
+        return False
+    _, newline = _read_text_keep_newline(root / RULES_FILE)
+    _write_text(root / RULES_FILE, text, newline)
+    return gs._git(["add", "--", RULES_FILE], root).returncode == 0
+
+
+def _continue_rebase(root: Path, attributes: Path) -> subprocess.CompletedProcess[str]:
+    """`git rebase --continue` after `_replay` settled each conflicted path, with the replay's union attributes and
+    the replayed commit's own message (no editor)."""
+    return gs._git(
+        ["-c", f"core.attributesFile={attributes.as_posix()}", "-c", "core.editor=true", "rebase", "--continue"],
+        root, timeout=TRUNK_PUSH_TIMEOUT_S,
+    )
+
+
+def _rebase_trunk(root: Path, trunk: str, attributes: Path) -> subprocess.CompletedProcess[str]:
+    """The script's one rebase: the trunk's own unpushed commits onto `origin/<trunk>`. Never a slice branch."""
+    return gs._git(
+        ["-c", f"core.attributesFile={attributes.as_posix()}", "rebase", "--autostash", f"origin/{trunk}"],
+        root, timeout=TRUNK_PUSH_TIMEOUT_S,
+    )
+
+
+def trunk_push(root: Path, trunk: str, slug: str) -> dict[str, Any]:
+    """Push the trunk's unpushed commits from home (`root`), never forced. Refused before any push when an
+    unpushed commit changes another roadmap's state file. When origin rejects the push (another machine
+    pushed first), the unpushed commits are replayed onto `origin/<trunk>` (`_replay`) and pushed again,
+    `PUSH_ATTEMPTS` pushes at most; a refusal while origin did not move fails at once with git's reason.
+    The replay settles two conflicts itself: Log lines both sides added to this roadmap's state file, and two
+    changes of the Roadmap sessions section of `CLAUDE.md`, where both roadmaps' lines are kept. A takeover
+    replayed over a change the old machine pushed in between keeps none of that machine's values: the taker's
+    worktrees, ports, lead ids, board and integration worktree stand, a pause of the old machine goes, and a
+    standing go it switched on is switched off again. Any
+    other conflict stops it, with the checkout as it was.
+    `replayed` is the number of commits rebased before the push that landed; `recompile` is always False (a lost wiki compile is replayed like any other commit)."""
+    if not gs._ref_exists(f"refs/remotes/origin/{trunk}", root):
+        raise RoadmapError(f"origin/{trunk} does not exist: push {trunk} once by hand")
+    if not gs._ref_exists(f"refs/heads/{trunk}", root):
+        raise RoadmapError(f"the trunk {trunk} has no local branch in home ({root.as_posix()})")
+    commits = _unpushed(root, trunk)
+    if not commits:
+        return {"pushed": False, "replayed": 0, "recompile": False}
+    for sha, subject, _parents in commits:
+        other = _teammates_file_in(sha, slug, root)
+        if other:
+            raise RoadmapError(f"an unpushed commit changes roadmap {other}'s file: {sha[:7]} {subject}")
+    replayed = 0
+    path = root / STATE_DIR / f"{slug}.md"
+    with state_lock(path) as held:
+        for attempt in range(1, PUSH_ATTEMPTS + 1):
+            pushed = _push_trunk(root, trunk)
+            if pushed.returncode == 0:
+                return {"pushed": True, "replayed": replayed, "recompile": False}
+            if "rejected]" not in pushed.stderr:  # `[rejected]` (not a fast-forward) or `[remote rejected]`
+                raise RoadmapError(f"git push origin {trunk}:{trunk} failed: {_first_line(pushed.stderr)}")
+            if attempt == PUSH_ATTEMPTS:
+                break
+            if not held:
+                raise RoadmapError(f"cannot replay onto origin/{trunk}: the state file {path.as_posix()} is busy: try again")
+            replayed = _replay(root, trunk, slug, _push_reason(pushed.stderr))
+    raise RoadmapError(f"origin/{trunk} keeps moving: try again")
 
 
 def _script_has_find(script: str) -> bool:
@@ -6988,7 +8230,7 @@ def pr_check(state: State, root: Path, slice_id: str, trunk: str | None) -> dict
     # `Docs/Roadmap/<slug>.md` lands on the same file when checked out.
     trunk_ref = gs.resolve_main_ref(trunk, root) if trunk else None
     if expected_oid and trunk_ref and not slice_repo(row):
-        own = [f":(icase){STATE_DIR}/{state.slug}.md", f":(icase){STATE_DIR}/{state.slug}{YOU_SUFFIX}"]
+        own = [f":(icase){STATE_DIR}/*.md"]  # every roadmap's state file (a teammate's too) and its .you.md
         diff = gs._git(["diff", "--name-only", "--no-renames", f"{trunk_ref}...{expected_oid}", "--", *own], root)
         if diff.returncode != 0:
             problems.append(f"cannot compare {branch} with {trunk_ref}: {(diff.stderr or '').strip()[:200]}")
@@ -7674,6 +8916,11 @@ def existing_target(root: Path, worktree: str, branch: str, base_sha: str) -> st
     if Path(worktree).exists():
         return "mismatch"
     if not branch_exists:
+        # pushed by a lead on another machine (a roadmap taken over): `git worktree add <worktree> <branch>`
+        # makes the local branch from `origin/<branch>`, when that one descends from the row's `base-sha`
+        remote = f"refs/remotes/origin/{branch}"
+        if gs._ref_exists(remote, root) and descends_from(remote, base_sha, root):
+            return "branch"
         return "none"
     return "branch" if ours else "mismatch"
 
@@ -7856,8 +9103,11 @@ def next_dispatch(state: State, payload: dict[str, Any], root: Path) -> dict[str
         if dep_branches:
             base_ref = dep_branches[0]
             base_spec = f"refs/heads/{base_ref}"
+            target = f"refs/heads/{branch}"
+            if existing == "branch" and not gs._ref_exists(target, run_root):  # on origin only (`existing_target`)
+                target = f"refs/remotes/origin/{branch}"
             merge_in = cut_remaining(
-                run_root, f"refs/heads/{branch}", dep_branches, from_scratch=existing not in ("branch", "worktree"),
+                run_root, target, dep_branches, from_scratch=existing not in ("branch", "worktree"),
             )
         base_sha = gs._git_out(["rev-parse", base_spec], run_root) or ""
         dispatch.append({
@@ -12266,6 +13516,16 @@ def build_parser() -> argparse.ArgumentParser:
     mk = sub.add_parser("marker", help="write, clear or show the repository's roadmap marker", parents=[common])
     mk.add_argument("action", choices=("write", "clear", "show"))
     sub.add_parser("locate", help="find this repository's roadmap and its home from any checkout", parents=[common])
+    to = sub.add_parser("takeover", help="make this installation the owner of a roadmap, from its new home on the trunk",
+                        parents=[common])
+    to.add_argument("target", metavar="slug", help="the roadmap to take over")
+    to.add_argument("--created-home", dest="created_home", action="store_true",
+                    help="home was created for this takeover (home-created=yes)")
+    tk = sub.add_parser("trunk", help="push the trunk from home, replaying onto origin's trunk when it moved",
+                        parents=[common])
+    tk.add_argument("action", choices=("push",))
+    tm = sub.add_parser("teammates", help="the roadmaps on origin that another installation owns", parents=[common])
+    tm.add_argument("--fetch", action="store_true", help="git fetch origin first; a failed fetch reads the refs already here")
     sub.add_parser("next", help="the recovery brief: where it stands, what to do, what to type and where",
                    parents=[common])
     yo = sub.add_parser("you", help="render or delete the user's instruction file docs/roadmap/<slug>.you.md", parents=[common])
@@ -12354,7 +13614,8 @@ def _dispatch(args: argparse.Namespace, cwd: Path) -> dict[str, Any]:
                 )
             raise RoadmapError(f"{path} already exists")
         triage = json.loads(Path(args.triage).read_text(encoding="utf-8"))
-        state = init_state(args.new_slug, Path(args.home), triage, status=args.status)
+        refuse_teammates_ids(root, [str(item.get("id", "")) for item in triage.get("slices", [])])
+        state = init_state(args.new_slug, Path(args.home), triage, status=args.status, root=root)
         state.path = path
         save_state(state)
         track_roadmap(state, root)
@@ -12364,10 +13625,16 @@ def _dispatch(args: argparse.Namespace, cwd: Path) -> dict[str, Any]:
         if args.action == "clear":
             try:
                 slug: str | None = load_state(root, args.slug).slug
+            except NotOwnerError:  # a teammate's roadmap: its marker is not this clone's to clear
+                raise
             except (RoadmapError, OSError, ValueError):
                 slug = None
             marker_clear(root, slug)
         return {"marker": marker_read(root)}
+    if args.command == "takeover":  # a roadmap this installation does not own yet: no load_state
+        return takeover(root, args.target, args.created_home)
+    if args.command == "teammates":  # reads origin's refs only; needs no state file of this installation
+        return teammate_roadmaps(root, fetch=args.fetch)
     if args.command == "probe":  # runs before any state file exists
         todo = Path(args.todo) if args.todo else None
         return gather_probe(root, todo if todo is None or todo.is_absolute() else cwd / todo)
@@ -12567,8 +13834,15 @@ def _dispatch(args: argparse.Namespace, cwd: Path) -> dict[str, Any]:
             result = go_on(state) if args.action == "on" else go_off(state)
         save_state(state)
         return result
+    if args.command == "trunk":  # push: from home; replays onto origin's trunk when another machine pushed first
+        require_home(state, root)
+        main_branch = gs.detect_main_branch(root)
+        trunk = gs.detect_trunk(root, main_branch)["trunk"] or main_branch
+        if not trunk:
+            raise RoadmapError(f"no trunk found in home ({root.as_posix()}): git config roadmap.trunk <trunk>")
+        return trunk_push(root, trunk, state.slug)
     if args.command == "rules":  # render/check need no home; install/retire write, so they do
-        claude_md = root / "CLAUDE.md"
+        claude_md = root / RULES_FILE
         text, newline = _read_claude_md(claude_md)
         slug, home = state.slug, state.header["home"]
         if args.action == "render":
@@ -12576,7 +13850,7 @@ def _dispatch(args: argparse.Namespace, cwd: Path) -> dict[str, Any]:
         if args.action == "check":
             return rules_check(text, slug, home)
         require_home(state, root)
-        new_text = rules_install(text, slug, home) if args.action == "install" else rules_retire(text)
+        new_text = rules_install(text, slug, home) if args.action == "install" else rules_retire(text, slug)
         _write_text(claude_md, new_text, newline)
         append_log(state, f"rules {args.action}")
         save_state(state)

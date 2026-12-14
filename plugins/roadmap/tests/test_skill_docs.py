@@ -18,7 +18,7 @@ import roadmap_state as rs  # noqa: E402
 
 COMMANDS = ("intake", "setup", "plan", "manifest", "run", "status", "done", "tune")
 # skills that are not roadmap phases: no status or locate probe, no Re-entry command
-ADDED = ("install", "next", "go", "ask", "models", "bro")
+ADDED = ("install", "next", "go", "ask", "models", "bro", "takeover")
 # every skill that opens with the pinned lines and the fix rule
 OPENED = COMMANDS + ADDED
 # The command each skill names under `## Re-entry`: what to type when its session died.
@@ -2759,7 +2759,7 @@ def test_models_skill_is_user_invoked_and_has_the_three_forms() -> None:
                     "models machine --slug <slug>"):
         assert f'cd "<home>" && {FULL_STATE} {command}' in text, command
     assert "Models for this roadmap: judgement work on <name> (<tier>), building on <name> (<tier>)," in flat
-    assert 'git add docs/roadmap && git commit -m "Update roadmap <slug>" && git push origin <trunk>:<trunk>' in flat
+    assert f'git add docs/roadmap && git commit -m "Update roadmap <slug>" && {FULL_STATE} trunk push --slug <slug>' in flat
     assert "as `/roadmap:status tick` does" in flat
     assert "Leads already running keep the models they started with until they end." in flat
     never = " ".join(never_section(text).split())
@@ -3603,7 +3603,7 @@ LOOP_RULES = (
              "skills/run/SKILL.md",
              "is followed, on the trunk `<trunk>` from home (`<home>`), by"),
     LoopRule("l-bookkeeping-commit-command",
-             'git add docs/roadmap && git commit -m "Update roadmap <slug>" && git push origin <trunk>:<trunk>',
+             'git add docs/roadmap && git commit -m "Update roadmap <slug>" && STATE trunk push',
              "skills/run/SKILL.md",
              'git add docs/roadmap && git commit -m "Update roadmap <slug>" && git push origin <trunk>:<trunk>'),
     LoopRule("l-bookkeeping-commit-trailers-per-git-rules",
@@ -5404,3 +5404,256 @@ def test_codex_again_named_only_in_the_plan_skill() -> None:
             assert "--again" not in value, name
         elif isinstance(value, Template):
             assert "--again" not in value.template, name
+
+
+TAKEOVER_QUESTION = (
+    "Take over roadmap <slug> from <owner label>? Work on that machine that was not pushed is lost to the roadmap;"
+    " pushed branches and open pull requests are kept. Go?"
+)
+
+
+def test_takeover_skill_text() -> None:
+    text = skill_text("takeover")
+    assert frontmatter(text)["disable-model-invocation"] == "true"
+    assert frontmatter(text)["name"] == "takeover"
+    lines = [line.strip() for line in text.splitlines()]
+    assert lines.count(TAKEOVER_QUESTION) == 1, "the question, in the plan's words, asked once"
+    asked = section(text, "## 2. Ask once")
+    assert "never answered under the standing go" in " ".join(asked.split())
+    assert "Recommended:" not in asked, "no recommendation the standing go could take"
+    assert "Answer the question of §2 under the standing go" in never_section(text), "and the Never list says so"
+    order = [
+        f"{FULL_STATE} teammates --fetch",
+        TAKEOVER_QUESTION,
+        'git worktree add "<home_path>" <trunk>',
+        'cd "<home>" && git pull --ff-only',
+        f"{FULL_STATE} takeover <slug> [--created-home]",
+        'cd "<home>" && git add docs/roadmap && git commit -m "Update roadmap <slug>"',
+        f'cd "<home>" && {FULL_STATE} trunk push',
+        "Roadmap <slug> is yours now. Type /roadmap:next.",
+    ]
+    places = [text.index(step) for step in order]
+    assert places == sorted(places), "teammates --fetch, the question, the home, takeover, trunk push"
+    assert "git push" not in text, "the trunk is pushed with the state script's `trunk push` only"
+    assert "--slug <slug>" not in text
+    assert "roadmap <slug> was taken over by" in section(text, "## 4. Take it over and push")
+    assert "| `/roadmap:takeover` |" in (REPO / "README.md").read_text(encoding="utf-8")
+    manifest = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+    assert "./skills/takeover" in manifest["skills"]
+
+
+# ---------------------------------------------------------------- team roadmaps, piece 1: the texts (task 7)
+
+TRUNK_PUSH_BY_HAND = "git push origin <trunk>:<trunk>"
+# every file that pushed the trunk by hand before `trunk push`
+TRUNK_PUSH_FILES = (
+    "skills/done/SKILL.md", "skills/models/SKILL.md", "skills/run/SKILL.md", "skills/setup/SKILL.md",
+    "skills/status/SKILL.md", "skills/tune/SKILL.md", "references/git-rules.md", "references/planning.md",
+    "references/run-wave.md", "references/tail.md",
+)
+TAKEN_OVER_START = "roadmap <slug> was taken over"
+SKILL_TRUNK_PUSH = re.compile(r'(?:' + re.escape(FULL_STATE) + r'|roadmap_state\.py) trunk push')
+
+
+def test_no_text_pushes_the_trunk_by_hand() -> None:
+    """The trunk is pushed with the state script's `trunk push` only: no skill or reference text writes
+    `git push origin <trunk>:<trunk>` (in any quoting), and each file that did now runs `trunk push`, in the
+    form that file writes its state commands: `STATE trunk push` in a reference file and in the run core, the
+    full command or `roadmap_state.py trunk push` in another skill."""
+    by_hand = re.compile(r"git push\s+origin\s+\S*<trunk>")
+    for path in skill_files() + reference_files():
+        text = path.read_text(encoding="utf-8")
+        where = path.relative_to(ROOT).as_posix()
+        assert TRUNK_PUSH_BY_HAND not in text and not by_hand.search(text), f"{where} pushes the trunk by hand"
+    for name in TRUNK_PUSH_FILES:
+        text = (ROOT / name).read_text(encoding="utf-8")
+        assert "trunk push" in text, f"{name} lost its push"
+        for number, line in enumerate(text.splitlines(), 1):
+            for match in re.finditer(r"\S+ trunk push", line):
+                written = line[:match.end()]
+                if name.startswith("references/") or name == RUN_CORE:  # the run core writes `STATE <subcommand>`
+                    assert written.endswith("STATE trunk push"), f"{name}:{number}: {line.strip()}"
+                elif not written.endswith("`trunk push"):  # a prose mention, not a command
+                    assert SKILL_TRUNK_PUSH.search(written), f"{name}:{number}: {line.strip()}"
+    # the bookkeeping commits keep `git add docs/roadmap` before the push
+    assert 'git add docs/roadmap && git commit -m "Update roadmap <slug>" && STATE trunk push' in reference("tail.md")
+    assert 'git add docs/roadmap && git commit -m "Update roadmap <slug>" && STATE trunk push' in skill_text("run")
+    assert (f'cd "<home>" && git add docs/roadmap && git commit -m "Update roadmap <slug>" && {FULL_STATE} trunk push'
+            in skill_text("status"))
+    # where a text says what a failed push means, the taken-over message is a stop that starts nothing more
+    for flat in (flat_text(reference("git-rules.md")), flat_text(section(skill_text("done"), "## 4. Close"))):
+        assert f"An error that starts `{TAKEN_OVER_START}` is a stop: say the message, start nothing more." in flat
+    assert rs.TAKEN_OVER.startswith(TAKEN_OVER_START.replace("<slug>", "{slug}"))
+    # the trunk push asks for no new wiki compile: no text names `recompile`
+    for path in skill_files() + reference_files():
+        assert "recompile" not in path.read_text(encoding="utf-8"), path.name
+    # the tail's rules retire removes this roadmap's line only, by the slug of its state file
+    tail = flat_text(reference("tail.md"))
+    assert ("Run `STATE rules retire`. It passes this roadmap's slug, the one of its state file, and removes only"
+            " this roadmap's line") in tail
+    assert "a teammate's roadmap line stays" in tail
+
+
+INTAKE_OPEN_HERE = "Open here: <slug> (<owner label>, <status words>)[; ...]. Yours runs beside them."
+INTAKE_UNREADABLE = "Roadmap <slug> cannot be read by this version: update the plugin."
+INTAKE_ONE_TRUNK = (
+    "Roadmap <slug> (<owner label>) is open on <other_trunk>, and this clone builds on <trunk>. One repository has"
+    " one trunk: run git config roadmap.trunk <other_trunk>, then /roadmap:intake again."
+)
+INTAKE_TEAMMATES_TRUNK = "Trunk is <trunk>, where roadmap <slug> (<owner label>) is open; home is <home_path>."
+
+
+def test_intake_reads_teammates_and_takes_their_trunk() -> None:
+    intake = skill_text("intake")
+    lines = [line.strip() for line in intake.splitlines()]
+    flat = flat_text(intake)
+    # §1: after locate, before the triage, the teammates' roadmaps are read from a fresh fetch
+    where = section(intake, "## 1. Where are we")
+    teammates = f"{FULL_STATE} teammates --fetch"
+    assert intake.count(teammates) == 1 and teammates in where
+    assert where.index(f"{FULL_STATE} locate") < where.index(teammates)
+    assert intake.index(teammates) < intake.index("1. **Triage draft (subagent).**")
+    # the three lines, in the plan's words; the two stops come before the line that goes on
+    for line in (INTAKE_OPEN_HERE, INTAKE_UNREADABLE, INTAKE_ONE_TRUNK):
+        assert lines.count(f"`{line}`") == 1, line
+    stops = flat_text(where)
+    one_trunk = ("`other_trunk` set: stop with this line, its `<slug>` and `<owner label>` from the first entry of"
+                 f" `other_roadmaps` (the open roadmaps on that branch): `{INTAKE_ONE_TRUNK}`")
+    assert (stops.index(f"stop with `{INTAKE_UNREADABLE}`") < stops.index(one_trunk)
+            < stops.index(f"say this line and go on: `{INTAKE_OPEN_HERE}`"))
+    assert "`unreadable` true on an open one" in stops
+    assert "only the roadmaps of `roadmaps` with `open` true count" in stops
+    # the refusals of a roadmap of this installation stay, and fire only for one
+    for refusal in ("Roadmap <slug> is <status words>; finish it: /roadmap:next",
+                    "Roadmaps <names> are open in this repo; finish them first."):
+        assert refusal in where, refusal
+    assert "`locate` finds only this installation's roadmaps: the refusals above never fire for a teammate's." in stops
+    assert "Start another anyway?" in where
+    # §4: a teammate's trunk is taken without a question, before case 1
+    home = flat_text(section(intake, "## 4. Home"))
+    case = home.index("First, a teammate's trunk: `trunk_configured` is false and §1's `teammates` gave a `trunk`.")
+    first = home.index("1. `trunk_configured` is true: no question.")
+    assert case < first
+    taken = home[case:first]
+    assert "No question: run `git config roadmap.trunk <teammates.trunk>`, run the probe again" in taken
+    assert f"`{INTAKE_TEAMMATES_TRUNK}`" in taken and f"`{INTAKE_TEAMMATES_TRUNK}`" in lines
+    # §5: the triage gets the ids in use; an init refused for one is run again with another id, once, unasked
+    project = flat_text(section(intake, "## 5. Project-wide pass"))
+    triage = project[project.index("1. **Triage draft (subagent).**"):project.index("Its instruction:")]
+    assert "the line `Slice ids already in use: <ids>`" in triage and "non-empty `ids`" in triage
+    write = project[project.index("4. **Write.**"):project.index("5. **Header values.**")]
+    assert "An error that starts `slice id <id> is used by roadmap`" in write
+    assert "Without asking, give the slice another id in `triage.json`" in write
+    assert "then run `init` again, once. A second refusal: show it and stop." in write
+    # the words the text names are the script's
+    source = Path(rs.__file__).read_text(encoding="utf-8")
+    assert "f\"slice id {row['id']} is used by roadmap {item['slug']}\"" in source
+    assert "--fetch" in source and "unreadable" in source and 'payload["other_roadmaps"] = ' in source
+    assert "teammates --fetch" in flat
+
+
+def test_run_stops_when_the_roadmap_was_taken_over_and_stays_under_its_limit() -> None:
+    core = (ROOT / RUN_CORE).read_text(encoding="utf-8")
+    stops = flat_text(core_section("15"))
+    assert f"An error that starts `{TAKEN_OVER_START}` stops the whole run: say it, start nothing more." in stops
+    assert "is the one stop of this session's whole run" in stops, "the second-watcher stop stays as it was"
+    assert rs.TAKEN_OVER.startswith(TAKEN_OVER_START.replace("<slug>", "{slug}"))
+    size = loaded_size(core)
+    assert size < RUN_CORE_LIMIT, f"the core is {size} characters as loaded, not under {RUN_CORE_LIMIT}"
+
+
+TEAMS_VERSION_RULE = ("Several people on one repository: each needs this version of the plugin or a newer one."
+                      " An older one refuses to start beside another roadmap.")
+
+
+def test_readme_names_the_version_rule_for_teams() -> None:
+    readme = (REPO / "README.md").read_text(encoding="utf-8")
+    needs = section(readme, "## What you need")
+    assert needs, "the README lists its requirements under ## What you need"
+    assert f"- {TEAMS_VERSION_RULE}" in needs.splitlines(), "one item of the requirements list, word for word"
+    assert readme.count(TEAMS_VERSION_RULE) == 1
+
+
+def test_takeover_skill_redoes_a_takeover_that_lost_to_the_old_machine() -> None:
+    """A takeover commit that loses to the old machine's row change cannot be pushed again: §4 undoes that one
+    commit and takes over again on top of origin, once; a second loss undoes and stops. Nothing forces."""
+    text = skill_text("takeover")
+    step = flat_text(section(text, "## 4. Take it over and push"))
+    conflict = "The error `cannot replay onto origin/<trunk>: conflict in docs/roadmap/<slug>.md`"
+    assert conflict in step and "the old machine wrote the roadmap after your pull" in step
+    order = [
+        conflict,
+        '`cd "<home>" && git log -1 --format=%s` prints `Update roadmap <slug>`',
+        '`cd "<home>" && git rev-list --count origin/<trunk>..HEAD` prints `1`',
+        '`cd "<home>" && git reset --keep HEAD~1`',
+        '`cd "<home>" && git pull --ff-only`',
+        "Run this section again from `takeover <slug>`, with `--created-home` when you passed it the first time",
+        "That error a second time: undo the commit with steps 1 and 2, so nothing unpushed stays",
+        "`The old machine is still writing roadmap <slug>. Stop its run there, then type /roadmap:takeover <slug>"
+        " again.` and stop.",
+        "Any other error: show it and stop.",
+    ]
+    places = [step.index(phrase) for phrase in order]
+    assert places == sorted(places), "the check, the undo, the pull, the takeover again; then the second loss"
+    assert "take it over again on top of origin, once" in step
+    lines = [line.strip() for line in text.splitlines()]
+    assert ("`The old machine is still writing roadmap <slug>. Stop its run there, then type /roadmap:takeover <slug>"
+            " again.`") in lines
+    again = flat_text(section(text, "## Re-entry"))
+    assert "When that push stops with `conflict in docs/roadmap/<slug>.md`, follow §4's undo" in again
+    assert "reset --hard" not in text and "--force" not in text and "push -f" not in text
+    assert "Push the trunk any other way than with `trunk push`; force a push; rebase a slice branch." in never_section(text)
+
+
+def test_setup_brings_the_trunk_up_to_origin_before_rules_install() -> None:
+    """A teammate's setup commit may have reached origin since this home's last pull: setup step 2, and the run's
+    tune round, bring the trunk up to origin (fetch, then a fast-forward; a refusal for commits origin lacks is a
+    `trunk push`) before `rules install` writes the CLAUDE.md section."""
+    setup = section(skill_text("setup"), "## 3. Fix, ask once, write")
+    fetch = 'cd "<home>" && git fetch origin && git merge --ff-only origin/<trunk>'
+    push = f'cd "<home>" && {FULL_STATE} trunk push'
+    install = "`roadmap_state.py rules install`"
+    assert setup.index("2. First bring home's trunk up to origin") < setup.index(fetch) < setup.index(push) \
+        < setup.index(install) < setup.index("3. Env template")
+    assert "When the merge refuses because the trunk `<trunk>` holds commits origin lacks" in flat_text(setup)
+    tuning = flat_text(run_file("run-start.md"))
+    tuning = tuning[tuning.index("- `tuning`: a tune round from `/roadmap:tune`."):]
+    assert tuning.index(fetch) < tuning.index('cd "<home>" && STATE trunk push') < tuning.index("Then `STATE rules install`")
+
+
+def test_takeover_skill_stops_off_the_trunk_and_when_nothing_was_pushed() -> None:
+    """A takeover from a checkout off the trunk would commit on that branch and push nothing: §3 stops before it, the
+    script refuses it, and §4 reads `pushed: false` after the takeover commit as a stop. The takeover also switches
+    a standing go off."""
+    text = skill_text("takeover")
+    home = flat_text(section(text, "## 3. Home"))
+    assert "`git branch --show-current` prints another branch there" in home
+    lines = [line.strip() for line in text.splitlines()]
+    assert "`This checkout is on <branch>. Switch it to <trunk>, then type /roadmap:takeover <slug> again.`" in lines
+    step = flat_text(section(text, "## 4. Take it over and push"))
+    assert "a checkout that is not on the trunk `<trunk>`" in step
+    assert "A payload with `pushed: false` right after the takeover commit is not a success" in step
+    assert "Both ways it switches a standing go off: it was given for the old machine's run." in step
+    source = Path(rs.__file__).read_text(encoding="utf-8")
+    assert 'f"takeover runs on the trunk {trunk}: this checkout is on {branch or \'a detached HEAD\'}"' in source
+
+
+def test_intake_brings_the_trunk_up_to_origin_beside_teammates() -> None:
+    """Beside a teammate's open roadmap, intake brings home's trunk up to origin once home is known or made in §4 and
+    before anything of the new roadmap is written (`init` in §5, `todo add` in §7); alone it skips that."""
+    intake = skill_text("intake")
+    merge = 'cd "<home>" && git merge --ff-only origin/<trunk>'
+    assert intake.count(merge) == 1
+    home = section(intake, "## 4. Home")
+    assert merge in home
+    assert home.index('git worktree add "<home_path>" <trunk>') < home.index(merge)
+    assert home.index("From here on, every shell command of this session starts with") < home.index(merge)
+    assert intake.index(merge) < intake.index(" init <slug> --home <home>") < intake.index(" todo add --from")
+    flat = flat_text(home)
+    paragraph = flat[flat.index("**Beside teammates' roadmaps.**"):flat.index("**Models for this roadmap.**")]
+    assert paragraph.startswith("**Beside teammates' roadmaps.** When §1's `teammates` gave at least one open roadmap,")
+    assert "With no open teammate's roadmap, skip this paragraph." in paragraph
+    assert ("`Bring the trunk <trunk> in home (<home>) up to origin first, then type /roadmap:intake again.` and stop;"
+            " nothing of the new roadmap is written yet.") in paragraph
+    for text in (flat_text(skill_text("setup")), flat_text(run_file("run-start.md"))):
+        assert "because a local change is in the way" in text and "show git's line and go on" in text

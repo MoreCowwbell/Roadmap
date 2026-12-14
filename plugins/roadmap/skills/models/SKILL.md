@@ -68,7 +68,7 @@ nothing was written.
 The command wrote one line in home's state file. Commit it on the trunk `<trunk>` from home
 (`<home>`), as `/roadmap:status tick` does, per `references/git-rules.md` (`<trunk>` is the
 `trunk` of `roadmap_state.py status --no-gh`, run from home):
-`cd "<home>" && git add docs/roadmap && git commit -m "Update roadmap <slug>" && git push origin <trunk>:<trunk>`.
+`cd "<home>" && git add docs/roadmap && git commit -m "Update roadmap <slug>" && python3 "${CLAUDE_PLUGIN_ROOT}/scripts/roadmap_state.py" --data "${CLAUDE_PLUGIN_DATA}" trunk push --slug <slug>`.
 A home with other changes staged is not touched: `git add docs/roadmap` takes only the state
 files.
 

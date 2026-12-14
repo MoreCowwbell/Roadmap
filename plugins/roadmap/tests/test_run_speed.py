@@ -2384,6 +2384,7 @@ def test_released_state_file_dispatches_as_before(tmp_path: Path, monkeypatch: p
         pytest.skip("commit 85d72e6 is not in this clone")
     # `integrate`, mid wave 1: s1 builds (gh is off, so no PR is seen), `outsider` of wave 2 waits for it, no built line
     wave = _early(tmp_path, monkeypatch)
+    _edit(wave, lambda state: state.header.update({"owner": ""}))  # a roadmap from before the update: no owner line
     worktree = wave.scratch("s1")
     _edit(wave, lambda state: rs.apply_set(state, "slice", "s1", [
         f"worktree={worktree.as_posix()}", "branch=feature/s1", "lead-id=lead-s1",

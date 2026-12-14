@@ -62,6 +62,27 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/roadmap_state.py" --data "${CLAUDE_PLUGIN
   `origin/<trunk>`, so a roadmap closed on a `dev` trunk reads as closed from the main
   checkout before the next release.)
 
+`locate` finds only this installation's roadmaps: the refusals above never fire for a
+teammate's. Then read the roadmaps of other installations on origin (it fetches first):
+
+```
+python3 "${CLAUDE_PLUGIN_ROOT}/scripts/roadmap_state.py" --data "${CLAUDE_PLUGIN_DATA}" teammates --fetch
+```
+
+Keep its `trunk`, `other_trunk`, `other_roadmaps`, `roadmaps` and `ids` for §4 and §5; only the
+roadmaps of `roadmaps` with `open` true count. A roadmap's owner label is its `owner_label`;
+when that is empty, the first 8 characters of its `owner_id`; when both are empty, `another
+installation`. `<trunk>` below is the trunk `git config roadmap.trunk` names. In this order:
+
+- `unreadable` true on an open one: stop with
+  `Roadmap <slug> cannot be read by this version: update the plugin.`
+- `other_trunk` set: stop with this line, its `<slug>` and `<owner label>` from the first entry
+  of `other_roadmaps` (the open roadmaps on that branch):
+  `Roadmap <slug> (<owner label>) is open on <other_trunk>, and this clone builds on <trunk>. One repository has one trunk: run git config roadmap.trunk <other_trunk>, then /roadmap:intake again.`
+- Open ones: say this line and go on:
+  `Open here: <slug> (<owner label>, <status words>)[; ...]. Yours runs beside them.`
+- None: say nothing and go on.
+
 **The standing go.** It holds when the user typed `/roadmap:go` in this session, or when, on a
 resume (Re-entry), `STATE status` returns `standing_go.on` true. Under it, follow the rule in
 `references/rules.md` ("The standing go"): each question below that carries a `Recommended:`
@@ -131,7 +152,14 @@ Read `trunk_configured`, `trunk`, `main_branch`, `trunk_recommendation` (`trunk`
 `deploy_signals`, `dev_branch_exists`, `home_path`, `home_exists`, `trunk_checked_out_in` and
 `worktree_folder_problem`. When `worktree_folder_problem` is set, say it as it stands and stop
 before any question: run `/roadmap:install` and choose another worktree folder, or move or
-rename the folder it names. Then by case:
+rename the folder it names. Then by case.
+
+First, a teammate's trunk: `trunk_configured` is false and §1's `teammates` gave a `trunk`.
+No question: run `git config roadmap.trunk <teammates.trunk>`, run the probe again (its
+`home_path` is now the path for that trunk), say
+`Trunk is <trunk>, where roadmap <slug> (<owner label>) is open; home is <home_path>.`
+with an open roadmap of `roadmaps`. Skip the cases and their answers below; go on at "When the
+trunk `<trunk>` is not `<main>`".
 
 1. `trunk_configured` is true: no question. Say
    `Trunk is <trunk>; home is <home_path>.`
@@ -175,6 +203,16 @@ When the trunk `<trunk>` is not `<main>`, home must exist; create it when it doe
    §5 records `set header home-created=yes` right after `init`.
 
 From here on, every shell command of this session starts with `cd "<home>" && `.
+
+**Beside teammates' roadmaps.** When §1's `teammates` gave at least one open roadmap, bring
+home's trunk up to origin now, before anything of the new roadmap is written into home
+(`init` in §5, `todo add` in §7). §1's `teammates --fetch` already fetched:
+`cd "<home>" && git merge --ff-only origin/<trunk>`
+A home already up to date (a worktree just made from origin) prints so and changes nothing. A
+refusal: show git's line, say
+`Bring the trunk <trunk> in home (<home>) up to origin first, then type /roadmap:intake again.`
+and stop; nothing of the new roadmap is written yet. With no open teammate's roadmap, skip
+this paragraph.
 
 **Models for this roadmap.** The last question of this step, asked once, before the triage
 subagent (§5) starts. There is no state file yet, so read the machine's models, never a
@@ -236,7 +274,9 @@ context's line cap.
    null, pass no `model`) with: the agreed scope as a list, the text of each to-do item in scope, the
    decisions the user already stated, the probe JSON, and, when `docs/wiki/index.md` exists,
    the wiki findings with their page names (the hits of the searches above, never the whole
-   index) plus the last 30 lines of `docs/wiki/log.md`. Its
+   index) plus the last 30 lines of `docs/wiki/log.md`, and, when §1's `teammates` gave a
+   non-empty `ids`, the line `Slice ids already in use: <ids>` (teammates' open roadmaps hold
+   them; no slice of this one takes one). Its
    instruction:
 
    > Propose slices from the agreed scope, matched to the to-do items where they exist. For
@@ -306,7 +346,11 @@ context's line cap.
 4. **Write.** Save the agreed draft as `<scratchpad>/triage.json`, then:
    `cd "<home>" && python3 "${CLAUDE_PLUGIN_ROOT}/scripts/roadmap_state.py" --data "${CLAUDE_PLUGIN_DATA}" init <slug> --home <home> --from <scratchpad>/triage.json --status intake`
    It writes the state file, the roadmap marker, the registry entry and
-   `docs/roadmap/<slug>.you.md`. When §4 created home, run
+   `docs/roadmap/<slug>.you.md`. An error that starts `slice id <id> is used by roadmap`: a
+   teammate's open roadmap holds that id. Without asking, give the slice another id in
+   `triage.json` (and in every `depends_on`, `plan_after`, `blocks` and `merged:<id>` that
+   names it), then run `init` again, once. A second refusal: show it and stop.
+   When §4 created home, run
    `roadmap_state.py set header home-created=yes`.
    When the standing go was given before this point, write it now, then log each answer taken
    so far, one `go took --from <file>` each:

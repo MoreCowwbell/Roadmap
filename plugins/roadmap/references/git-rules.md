@@ -8,7 +8,10 @@ command it must run.
 
 Roadmap additions
 1. Trunk commits. A roadmap session commits on the trunk only with the subject
-   `Update roadmap <slug>`, pushed with `git push origin <trunk>:<trunk>`. That commit carries
+   `Update roadmap <slug>`, pushed from home with `STATE trunk push`, never with `git push`: it
+   never forces, and when another machine pushed first it replays this machine's unpushed
+   commits onto `origin/<trunk>` and pushes again. An error that starts
+   `roadmap <slug> was taken over` is a stop: say the message, start nothing more. That commit carries
    the state file `docs/roadmap/<slug>.md` (with the generated `<slug>.you.md`), and `docs/specs/*-<id>-design.md` and
    `docs/plans/*-<id>.md` for the roadmap's slices. At setup or the tail it also carries
    `TODOS.md`, the CLAUDE.md rules section, and, at the tail, the repo's changelog when it
@@ -16,12 +19,12 @@ Roadmap additions
    Two other commits land on the trunk. `Add repo wiki scaffold` is made once, by
    `STATE wiki init <home> --branch <trunk>`, when setup installs the wiki. The librarian's
    `Compile <author> <slug>` commits are made under the compile lock and pushed by the
-   orchestrator. `/roadmap:done` makes one `Close roadmap <slug>` commit (the state file,
+   orchestrator with `STATE trunk push`. `/roadmap:done` makes one `Close roadmap <slug>` commit (the state file,
    the deleted instruction file) when it closes, after the user's release go and before the
    release merge, so the release carries it to main. When `origin/<main>` holds commits the
    trunk lacks and merging them is conflict-free, `/roadmap:done` also lands one
    `Merge <main> into <trunk>` commit (`git merge --no-ff -m "Merge <main> into <trunk>" origin/<main>`,
-   pushed with `git push origin <trunk>:<trunk>`) before the release PR; a conflict stops it
+   which the `main_ahead_of_trunk` fix of `STATE release-fixes` makes and pushes itself) before the release PR; a conflict stops it
    with the conflicted paths. Nothing else lands on the trunk directly. In another repository a roadmap
    session commits nothing on its trunk; only its merged slice PRs land there.
 2. Merges. Slice PRs (`gh pr create --base <trunk>`) and integration PRs merge with
