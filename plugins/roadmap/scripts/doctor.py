@@ -382,7 +382,7 @@ def board_selftest() -> Dict[str, Any]:
     finally:
         pid = result["pid"]
         if isinstance(pid, int):
-            result["stopped"] = _stop_board(rs, state, pid)
+            result["stopped"] = _stop_board(rs, state, pid, result["url"])
             if not result["stopped"] and not result["error"]:
                 result["error"] = f"the board (process {pid}) did not stop"
         if old_no_gh is None:
@@ -393,15 +393,19 @@ def board_selftest() -> Dict[str, Any]:
     return result
 
 
-def _stop_board(rs: Any, state: Any, pid: int) -> bool:
-    """board stop, then the pid itself when it still runs (a board that never answered is not
-    stopped by board stop, which only signals a board that answers with its own pid)."""
+def _stop_board(rs: Any, state: Any, pid: int, url: str) -> bool:
+    """board stop, then the pid itself when it still runs, but only while `url` still answers with
+    the selftest's slug and this pid (`board_stop`'s rule): a board that ended meanwhile may have
+    left its pid to another process. A pid that runs and does not answer as this board is not
+    signalled, and the stop reads as failed."""
     try:
         rs.board_stop(state)
     except (RoadmapError, OSError, ValueError):
         pass
     if _wait(lambda: not pid_alive(pid), SELFTEST_STOP_S):
         return True
+    if not (url and rs.board_alive(url, SELFTEST_SLUG, pid=pid)):
+        return False
     try:
         os.kill(pid, signal.SIGTERM)
     except OSError:

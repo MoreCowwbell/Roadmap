@@ -16,6 +16,10 @@ Roadmap additions
    `docs/plans/*-<id>.md` for the roadmap's slices. At setup or the tail it also carries
    `TODOS.md`, the CLAUDE.md rules section, and, at the tail, the repo's changelog when it
    keeps one and the roadmap's raw note.
+   `/roadmap:done` makes one more `Update roadmap <slug>` commit before its release question,
+   when `docs/roadmap/` or `TODOS.md` holds a change after `STATE todo sync`; it carries both. It comes
+   before the question because after the approved commit the close commits nothing outside
+   `docs/roadmap/`.
    Two other commits land on the trunk. `Add repo wiki scaffold` is made once, by
    `STATE wiki init <home> --branch <trunk>`, when setup installs the wiki. The librarian's
    `Compile <author> <slug>` commits are made under the compile lock and pushed by the

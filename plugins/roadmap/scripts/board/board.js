@@ -2,7 +2,36 @@
 // Every piece of data is rendered with textContent / createElement, never as HTML.
 "use strict";
 
+// "Save a copy": one HTML file that opens from disk without the board. A pure function of the board's own page
+// (index.html), its stylesheet and script as the board serves them, and the data to show, so a test runs it
+// outside a browser. The data sits in a JSON script element whose text holds no "<", ">" or "&" (each is a \u
+// escape inside a JSON string, read back unchanged by JSON.parse): no text can end that element or start markup.
+// This file holds no closing tag of its own element either, since the copy carries it inline. "" when the page,
+// the stylesheet or the script does not have the expected shape: the caller then saves nothing.
+function boardCopyHtml(indexHtml, css, js, data) {
+  const SCRIPT = "scr" + "ipt";
+  const styleTag = '<link rel="stylesheet" href="/board.css">';
+  const scriptTag = "<" + SCRIPT + ' src="/board.js"></' + SCRIPT + ">";
+  const once = (text, marker) => text.indexOf(marker) >= 0 && text.indexOf(marker) === text.lastIndexOf(marker);
+  if (!once(indexHtml, styleTag) || !once(indexHtml, scriptTag)) return "";
+  if (new RegExp("</style", "i").test(css) || new RegExp("<(?:/?" + SCRIPT + "|!--)", "i").test(js)) return "";
+  const json = JSON.stringify(data).replace(/[<>&\u2028\u2029]/g,
+    (c) => "\\u" + ("000" + c.charCodeAt(0).toString(16)).slice(-4));
+  // spliced by position, never String.replace: "$&" in the text must stay as it is
+  const splice = (text, marker, by) => {
+    const at = text.indexOf(marker);
+    return text.slice(0, at) + by + text.slice(at + marker.length);
+  };
+  const withStyle = splice(indexHtml, styleTag, "<style>\n" + css + "</style>");
+  return splice(withStyle, scriptTag,
+    "<" + SCRIPT + ' type="application/json" id="board-copy">' + json + "</" + SCRIPT + ">\n"
+    + "<" + SCRIPT + ">\n" + js + "</" + SCRIPT + ">");
+}
+
+if (typeof module === "object" && module.exports) module.exports = { boardCopyHtml };
+
 (function () {
+  if (typeof document === "undefined") return;  // loaded by a test, for boardCopyHtml only
   const $ = (id) => document.getElementById(id);
   const tabs = $("tabs");
   const strip = $("strip");
@@ -16,6 +45,8 @@
   const parkedLine = $("parked");
   const conn = $("conn");
   const SVG_NS = links.namespaceURI;
+  // a saved copy carries its data here and never asks the board for anything
+  const copyData = $("board-copy");
 
   const POLL_MS = 5000;
   const RETRY_STREAM_MS = 30000;
@@ -44,6 +75,32 @@
 
   function clear(node) {
     while (node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function richInto(parent, text) {
+    // a closing message's markdown, as text nodes: **bold** and `code`, nothing else is read
+    const re = /\*\*(.+?)\*\*|`([^`]+)`/g;
+    let at = 0;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      if (m.index > at) parent.appendChild(document.createTextNode(text.slice(at, m.index)));
+      if (m[1] !== undefined) parent.appendChild(richInto(el("strong"), m[1]));
+      else parent.appendChild(el("span", "mono", m[2]));
+      at = re.lastIndex;
+    }
+    if (at < text.length) parent.appendChild(document.createTextNode(text.slice(at)));
+    return parent;
+  }
+
+  function rich(tag, cls, text) {
+    return richInto(el(tag, cls), String(text || ""));
+  }
+
+  function richBlock(text) {
+    // a multi-line message: one line each, a blank line as a gap
+    const box = el("div", "msg");
+    for (const line of String(text || "").split("\n")) box.appendChild(line.trim() ? rich("div", "", line) : el("div", "gap"));
+    return box;
   }
 
   function safeLink(url, text) {
@@ -267,6 +324,64 @@
     last.lastChild.classList.add("mono");
     if (view.last_event) last.title = view.last_event;
     strip.appendChild(last);
+    if (!copyData) strip.appendChild(saveBox(Boolean(payload.frozen)));
+  }
+
+  // ------------------------------------------------------------------ save a copy
+
+  // made once and put back after each render of the strip, so its line survives the next poll
+  const saver = { box: null, button: null, note: null };
+
+  function saveBox(frozen) {
+    if (!saver.box) {
+      saver.box = el("div", "save");
+      saver.button = el("button", "", "Save a copy");
+      saver.button.type = "button";
+      saver.button.title = "Save this board as one HTML file that opens without the board";
+      saver.button.addEventListener("click", saveCopy);
+      saver.note = el("span", "dim");
+      add(saver.box, saver.button, saver.note);
+    }
+    saver.box.classList.toggle("now", frozen);
+    return saver.box;
+  }
+
+  function localStamp(date) {
+    // "2026-12-19 23:41" in this computer's time
+    const pad = (n) => String(n).padStart(2, "0");
+    return date.getFullYear() + "-" + pad(date.getMonth() + 1) + "-" + pad(date.getDate()) + " "
+      + pad(date.getHours()) + ":" + pad(date.getMinutes());
+  }
+
+  function saveCopy() {
+    if (!payload || !payload.roadmaps || !payload.roadmaps.length) return;
+    const saved = localStamp(new Date());
+    // the views only: the board's own pid, build and read stamps stay out of the file
+    const data = { generated_at: payload.generated_at, roadmaps: payload.roadmaps, saved: saved };
+    if (payload.frozen) data.frozen = true;
+    const slug = String(payload.roadmaps[0].slug || "board").replace(/[^A-Za-z0-9._-]/g, "-");
+    const name = "roadmap-" + slug + "-" + saved.slice(0, 10) + ".html";
+    saver.note.textContent = "";
+    const get = (path) => fetch(path, { cache: "no-store" })
+      .then((response) => (response.ok ? response.text() : Promise.reject(new Error("HTTP " + response.status))));
+    Promise.all([get("/"), get("/board.css"), get("/board.js")]).then(([index, css, js]) => {
+      const html = boardCopyHtml(index, css, js, data);
+      if (!html) {
+        saver.note.textContent = " The page could not be copied, so no copy was saved.";
+        return;
+      }
+      const url = URL.createObjectURL(new Blob([html], { type: "text/html;charset=utf-8" }));
+      const a = el("a");
+      a.href = url;
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(url), 10000);
+      saver.note.textContent = " Saved as " + name + ".";
+    }, () => {
+      saver.note.textContent = " The board did not answer, so no copy was saved.";
+    });
   }
 
   // ------------------------------------------------------------------ cards
@@ -416,7 +531,8 @@
     const look = card.look_at && card.state !== "done" ? lookAt(card.look_at, true) : null;
     if (look) node.appendChild(add(el("div", "m"), look));
     if (card.state === "done") node.appendChild(el("span", "pill p-merged", "done"));
-    else node.appendChild(el("div", "m mono dim", card.line));
+    else if (card.line) node.appendChild(el("div", "m mono dim", card.line));
+    else if (card.note) node.appendChild(rich("div", "m dim", card.note));
     return node;
   }
 
@@ -425,9 +541,7 @@
     node.title = card.title;
     node.appendChild(el("div", "t dim", card.title));
     node.appendChild(el("div", "m" + (card.state === "merged" ? " red" : ""), [card.owner, card.text].filter(Boolean).join(" · ")));
-    if (card.state !== "released") {
-      for (const line of card.lines) node.appendChild(el("div", "m", line));
-    }
+    for (const line of card.lines) node.appendChild(rich("div", "m", line));
     return node;
   }
 
@@ -577,19 +691,26 @@
     if (card.kickoff) drawer.appendChild(section("kickoff", el("div", "mono path", card.kickoff)));
     if (card.you_path) drawer.appendChild(section("instructions", el("div", "mono path", card.you_path)));
     if (card.state === "done") return;
-    const act = el("div", "act", "When it is done, type:");
-    act.appendChild(el("span", "mono", card.line));
-    drawer.appendChild(act);
+    if (card.line) {
+      const act = el("div", "act", "When it is done, type:");
+      act.appendChild(el("span", "mono", card.line));
+      drawer.appendChild(act);
+    } else if (card.detail) {
+      drawer.appendChild(rich("div", "act calm", card.detail));
+    }
   }
 
-  function fillCloseDrawer(card) {
+  function fillCloseDrawer(card, view) {
     drawer.appendChild(drawerHead(card.title));
     drawer.appendChild(el("div", "sub", [card.owner, card.state].filter(Boolean).join(" · ")));
     drawer.appendChild(el("div", "name", card.text));
-    if (card.state !== "released") {
+    if (card.lines.length) {
       const box = el("div");
-      for (const line of card.lines) box.appendChild(el("div", "", line));
+      for (const line of card.lines) box.appendChild(rich("div", "", line));
       drawer.appendChild(section("close", box));
+    }
+    if (card.state === "released" && view.closing_message) {
+      drawer.appendChild(section("closing message", richBlock(view.closing_message)));
     }
     if (card.preview_url) drawer.appendChild(section("preview", safeLink(card.preview_url)));
     if (card.you_path) drawer.appendChild(section("instructions", el("div", "mono path", card.you_path)));
@@ -603,7 +724,7 @@
     layout.classList.toggle("open", Boolean(card));
     if (!card) return;
     if (card.kind === "gate") fillGateDrawer(card);
-    else if (card.kind === "close") fillCloseDrawer(card);
+    else if (card.kind === "close") fillCloseDrawer(card, view);
     else fillSliceDrawer(card, view);
   }
 
@@ -949,7 +1070,8 @@
   }
 
   function fetchState() {
-    fetch("/api/state", { cache: "no-store" })
+    // `tab=1`: the page's own request, which keeps this tab counted by a frozen board; the tools' never are
+    fetch("/api/state?tab=1", { cache: "no-store" })
       .then((response) => (response.ok ? response.json() : Promise.reject(new Error("HTTP " + response.status))))
       .then((data) => {
         apply(data);
@@ -1004,9 +1126,21 @@
     });
   }
 
-  window.setInterval(renderConn, 1000);
-
   ui.key = hashKey();
-  render();
-  connect();
+  if (copyData) {
+    // a saved copy: its own data, no event stream, no request, no reconnect, no "stopped updating"
+    let data = null;
+    try {
+      data = JSON.parse(copyData.textContent);
+    } catch (err) {
+      data = null;
+    }
+    if (data) apply(data);
+    else render();
+    conn.textContent = "A copy saved " + ((data && data.saved) || "earlier") + ". It holds paths on this computer.";
+  } else {
+    window.setInterval(renderConn, 1000);
+    render();
+    connect();
+  }
 })();

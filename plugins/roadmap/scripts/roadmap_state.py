@@ -42,10 +42,12 @@ report      parse a lead's, planner's, integrator's, librarian's or cut agent's 
 context     get, set or answer one slice's Context block
 waves       derive every slice's wave from plan-after (refused once run starts)
 screens     each repo slice's settled scope, out-of-scope and open questions
-todo        add the triage's slices to TODOS.md, or tick one slice's lines
+todo        add the triage's slices to TODOS.md, or tick one slice's lines; sync: write the follow-up
+            section (after-release tasks) and, with --later-from, the later section (left-over items)
 tail        paths: the tail's closing commit, only the paths that exist, and its `git add`
 collisions  rename slices whose feature branch already exists (setup)
-gates       auto-tick: tick open slice gates whose env key is set in .env
+gates       auto-tick: tick open slice gates whose env key is set in .env; ready: announce newly ready gates;
+            later <id>: move an open advisory gate after the release (ready-when status:released)
 plan-check  did the planner leave a spec and a plan whose handoff names the slice
 baseline    capture the trunk's known test failures, or compare a run's failures against them
 integrate   the header wave's integration branch, worktree and merge order, or record its merged PR
@@ -103,6 +105,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
@@ -494,6 +497,10 @@ def parse_state(text: str, source: str = "<text>") -> State:
         for dep in parse_ready_when(row["ready-when"])[1]:
             if dep not in ids:
                 raise RoadmapError(f"{source}: gate {row['id']} ready-when names unknown slice {dep!r}")
+        try:
+            check_released_kind(row)
+        except RoadmapError as exc:
+            raise RoadmapError(f"{source}: {exc}") from None
     # an empty section is no repos; a section with lines must hold the full header row
     repo_lines = blocks.get("Repos", [])
     repos = [
@@ -687,20 +694,23 @@ def check_enum(kind: str, key: str, value: str) -> str:
 # gate readiness: the optional `ready-when` column
 # --------------------------------------------------------------------------
 
-READY_WHEN_HELP = "empty, merged:<id>[,<id>...] or status:merged"
+READY_WHEN_HELP = "empty, merged:<id>[,<id>...], status:merged or status:released"
 # the roadmap reached `merged` once it is merged, tuning (a round on top of merged) or released
 REACHED_MERGED: tuple[str, ...] = ("merged", "tuning", "released")
 GATE_READY_LOG_RE = re.compile(r"^- \d{4}-\d{2}-\d{2} \d{2}:\d{2} gate (\S+) ready$")
 
 
 def parse_ready_when(value: str) -> tuple[str, list[str]]:
-    """("", []) for empty, ("status", []) for `status:merged`, ("merged", ids) for
-    `merged:<id>[,<id>...]`; anything else is refused."""
+    """("", []) for empty, ("status", []) for `status:merged`, ("released", []) for `status:released`
+    (a task done after the release), ("merged", ids) for `merged:<id>[,<id>...]`; anything else is
+    refused."""
     text = (value or "").strip()
     if not text:
         return "", []
     if text == "status:merged":
         return "status", []
+    if text == "status:released":
+        return "released", []
     if text.startswith("merged:"):
         ids = split_list(text[len("merged:"):])
         if ids:
@@ -712,12 +722,33 @@ def parse_ready_when(value: str) -> tuple[str, list[str]]:
 
 
 def format_ready_when(kind: str, ids: list[str]) -> str:
-    return {"": "", "status": "status:merged"}.get(kind, "merged:" + ",".join(ids))
+    return {"": "", "status": "status:merged", "released": "status:released"}.get(kind, "merged:" + ",".join(ids))
+
+
+def check_released_kind(gate: dict[str, str]) -> None:
+    """Only an `advisory` gate may wait for `status:released`: a `slice` gate holds slices the run builds
+    before the release, and a `release` gate is the look at the result that comes before it."""
+    if parse_ready_when(gate.get("ready-when", ""))[0] != "released":
+        return
+    if gate.get("kind") == "slice":
+        raise RoadmapError(
+            f"gate {gate['id']} is kind slice and waits for status:released: a slice gate holds slices the run"
+            " builds before the release; for a task after the release use kind=advisory with no blocks,"
+            " else give ready-when another value"
+        )
+    if gate.get("kind") == "release":
+        raise RoadmapError(
+            f"gate {gate['id']} is kind release and waits for status:released: a release gate is the look at the"
+            " result before the release; give it ready-when status:merged or empty, or use kind=advisory for a"
+            " task after the release"
+        )
 
 
 def check_ready_when(gate: dict[str, str], slice_ids: set[str] | list[str]) -> None:
     """Every slice a `merged:` value names is a slice of this roadmap, and none of them is a
-    slice the gate itself holds (it would wait for a merge it blocks)."""
+    slice the gate itself holds (it would wait for a merge it blocks); `status:released` only on an
+    `advisory` gate (`check_released_kind`)."""
+    check_released_kind(gate)
     kind, ids = parse_ready_when(gate.get("ready-when", ""))
     unknown = [sid for sid in ids if sid not in slice_ids]
     if unknown:
@@ -732,7 +763,8 @@ def gate_readiness(
 ) -> tuple[str, str]:
     """(state, waits_for) of one gate: `done` once ticked; else `ready` or `waiting`. An empty
     `ready-when` is ready at once, except on a `release` gate, which waits for `status:merged`.
-    `waits_for` names the unmerged slices by title, or "the merge"; empty unless waiting."""
+    `status:released` is ready only once the roadmap is `released`.
+    `waits_for` names the unmerged slices by title, "the merge" or "the release"; empty unless waiting."""
     if gate.get("ticked") == "yes":
         return "done", ""
     kind, ids = parse_ready_when(gate.get("ready-when", ""))
@@ -740,6 +772,8 @@ def gate_readiness(
         kind = "status"
     if kind == "status":
         return ("ready", "") if status in REACHED_MERGED else ("waiting", "the merge")
+    if kind == "released":
+        return ("ready", "") if status == "released" else ("waiting", "the release")
     missing = [sid for sid in ids if sid not in merged_ids]
     if missing:
         return "waiting", ", ".join(titles.get(sid, sid) for sid in missing)
@@ -749,6 +783,25 @@ def gate_readiness(
 def gate_states(state: State, merged_ids: set[str]) -> dict[str, tuple[str, str]]:
     titles = {row["id"]: row["title"] for row in state.slices}
     return {g["id"]: gate_readiness(g, merged_ids, state.header["status"], titles) for g in state.gates}
+
+
+def close_holds(state: State, merged_ids: set[str]) -> list[dict[str, str]]:
+    """The user's tasks that hold `/roadmap:done` (message 1), in the Gates section's order; only at `merged`,
+    empty at any other status. A task holds when it is the user's, open, of kind `advisory` or `slice`, ready, and
+    not one whose slices are all parked (it holds nothing then). A `release` gate is message 2's review check and
+    never holds; a `status:released` task is never ready before the release. Only a `slice` gate names slices:
+    `check_gate_kind` refuses an `advisory` gate that does."""
+    if state.header["status"] != "merged":
+        return []
+    readiness = gate_states(state, merged_ids)
+    parked = {row["id"] for row in state.slices if row["lane"] == "parked"}
+    holds: list[dict[str, str]] = []
+    for gate in state.gates:
+        held = gate_blocks(gate)
+        if (gate["owner"] == "user" and gate["ticked"] != "yes" and gate["kind"] in ("advisory", "slice")
+                and readiness[gate["id"]][0] == "ready" and not (held and all(sid in parked for sid in held))):
+            holds.append(gate)
+    return holds
 
 
 def local_merged_ids(state: State, root: Path) -> set[str]:
@@ -1480,12 +1533,13 @@ FLAKY_LOG_RE = re.compile(LOG_STAMP + r"flaky ([a-z0-9][a-z0-9-]*): (\S.*)$")
 # `tune round ` is `tune add`'s, and resets the agent records; `wave <N> integration blocked:` is the old end line
 # of an integrator, still read (it closes a record) and no longer written; `lead <id> launched:` is `launched`'s;
 # `limit:` is `limit back`'s; `cut <id> answer:` is `cut --answer-from`'s (`go: spoken` is under `go:`);
-# `mark <name>:` is `mark`'s; `baseline reused ` is `baseline reuse`'s, `baseline:` is `baseline`'s; `flaky <id>:` is `report`'s; `codex <id>:` and `codex failed <id>:` are `report`'s
+# `mark <name>:` is `mark`'s; `baseline reused ` is `baseline reuse`'s, `baseline:` is `baseline`'s; `flaky <id>:` is `report`'s; `codex <id>:` and `codex failed <id>:` are `report`'s;
+# `close facts:` is `close facts`'s
 LOG_RESERVED_RE = re.compile(
     r"^\s*(?:go:|go took:|models:|look-at |agent |integration |tune round |wave \d+ integration blocked:"
     r"|lead \S+ launched:|limit:|cut \S+ answer:"
     r"|codex (?:failed )?[a-z0-9][a-z0-9-]*:|mark (?:smoke-start|memory-w\d+|tail-changelog|tail-note):|flaky [a-z0-9][a-z0-9-]*:"
-    r"|baseline reused |baseline: |built |early plan )"
+    r"|baseline reused |baseline: |built |early plan |close facts:)"
 )
 # `built <id> at <head sha>`: `built`'s line; free text never matches it (`slice_built` reads it)
 BUILT_LOG_RE = re.compile(LOG_STAMP + r"built ([a-z0-9][a-z0-9-]*) at ([0-9a-f]{40})$")
@@ -1511,8 +1565,8 @@ def check_log_text(text: str) -> str:
     if LOG_RESERVED_RE.match(text):
         raise RoadmapError(
             "log: the text starts like a line a subcommand owns (go:, go took:, models:, look-at, agent,"
-            " integration, baseline reused, baseline:, tune round, lead <id> launched:, limit:, cut <id> answer:, mark <name>:, flaky <id>:, codex <id>:, codex failed <id>:, built, early plan); use"
-            " `go`, `models`, `agent`, `launched`, `limit back`, `cut --answer-from`, `mark`, `built`, `kickoff planner` or the report's look-at or"
+            " integration, baseline reused, baseline:, tune round, lead <id> launched:, limit:, cut <id> answer:, mark <name>:, flaky <id>:, codex <id>:, codex failed <id>:, built, early plan, close facts:); use"
+            " `go`, `models`, `agent`, `launched`, `limit back`, `cut --answer-from`, `mark`, `built`, `kickoff planner`, `close facts` or the report's look-at or"
             " flaky line, or word the entry differently"
         )
     return text
@@ -1899,7 +1953,10 @@ def look_at_links(state: State) -> dict[str, str]:
     return links
 
 
-LOOK_AT_NO_FILE = "the slice named no file; ask in the run's session."
+LOOK_AT_ASK = "ask in the run's session."
+LOOK_AT_NO_FILE = "the slice named no file; " + LOOK_AT_ASK
+# words first: a text that starts with the path is a path to the board (`lookKind`); an intake link is one too
+LOOK_AT_MISSING = "the link names {path}, which is not there yet; " + LOOK_AT_ASK
 LOOK_AT_URL_RE = re.compile(r"https?://\S+")
 LOOK_AT_GATE_RE = re.compile(r"([a-z0-9][a-z0-9-]*)\s+(\S.*)")
 # a path the lead names is relative to its worktree: never absolute, never out of it
@@ -1938,16 +1995,36 @@ def look_at_home(state: State, gate: dict[str, str], default: str) -> str:
     return repo["home"] if repo is not None and repo["home"] else default
 
 
+def look_at_found(path: str) -> bool:
+    """Whether an absolute look-at path names a file or folder that is there, by `_you_find`'s rule
+    (`out/0003` finds `out/0003_orders.sql`). True when the path cannot be checked (`~`, an error)."""
+    if not path or path.startswith("~"):
+        return True
+    target = Path(path)
+    try:
+        return not target.name or _you_find(target.parent, target.name) is not None
+    except (OSError, ValueError):
+        return True
+
+
 def look_at_text(gate: dict[str, str], link: str, readiness: str, home: str) -> str:
     """What the user is told to open for one gate: the link as an absolute path under `home` (a URL
     stays as it is), or, for a gate whose slice merged without naming one, a sentence saying so.
+    A path that is not there while the gate is ready and not ticked is named in LOOK_AT_MISSING.
     Empty when there is nothing to say: a link of `none`, a gate that is not ready, a gate no slice
     makes ready."""
     if link and link != LOOK_AT_NONE:
-        if LOOK_AT_URL_RE.fullmatch(link) or LOOK_AT_ABSOLUTE_RE.match(link):
+        if LOOK_AT_URL_RE.fullmatch(link):
             return link
-        rel = link[2:] if link.startswith("./") else link
-        return f"{home.rstrip('/')}/{rel}"
+        if LOOK_AT_ABSOLUTE_RE.match(link):
+            path = link
+        else:
+            rel = link[2:] if link.startswith("./") else link
+            path = f"{home.rstrip('/')}/{rel}"
+        checked = bool(home) or path == link  # a relative link under no home cannot be checked
+        if readiness == "ready" and gate["ticked"] != "yes" and checked and not look_at_found(path):
+            return LOOK_AT_MISSING.format(path=path)
+        return path
     if link or readiness != "ready" or gate["ticked"] == "yes":
         return ""
     kind, _ = parse_ready_when(gate.get("ready-when", ""))
@@ -2039,6 +2116,7 @@ def look_at_kickoff(state: State, slice_id: str, check_cmd: str, report_path: st
     lines += [
         f"  Before you end, write the report block to `{report_path}` (step 5), run",
         f"  `{check_cmd} \"{report_path}\" {ids}` from your worktree, and fix the report in that file until it passes.",
+        "  If the Write tool refuses that file, run no check: put the `look-at` lines in the block you reply with.",
     ]
     return "\n".join(lines)
 
@@ -2099,8 +2177,22 @@ def init_state(
     return state
 
 
+GATE_TITLE_MAX = 60  # a new gate's title names the task only; a file that already holds a longer one still loads
+
+
+def check_gate_title(gate: dict[str, str]) -> None:
+    """A new gate's title holds at most `GATE_TITLE_MAX` characters: its date, time window or condition is a
+    step of its own. Checked where a gate is written new (`init`, `slices add`, `tune add`), never at load."""
+    if len(gate["title"]) > GATE_TITLE_MAX:
+        raise RoadmapError(
+            f"gate {gate['id']} title has {len(gate['title'])} characters, over {GATE_TITLE_MAX}: a title names"
+            " the task only; put its date, time window or condition in kickoff as the first step, `When: ...`"
+        )
+
+
 def _triage_rows(triage: dict[str, Any]) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
-    """The slice and gate rows a triage JSON describes, each cell checked."""
+    """The slice and gate rows a triage JSON describes, each cell checked; a gate's title is held to
+    `GATE_TITLE_MAX` and its optional `kickoff` (steps separated by ';') is kept."""
     slices = [
         _blank_slice(
             id=validate_id(item["id"]), title=item["title"], lane=item.get("lane", "repo"),
@@ -2115,6 +2207,7 @@ def _triage_rows(triage: dict[str, Any]) -> tuple[list[dict[str, str]], list[dic
             id=validate_id(item["id"]), title=item["title"], lane=item.get("lane", "manual"),
             owner=item.get("owner", "user"), kind=item.get("kind", "advisory"),
             blocks=", ".join(item.get("blocks", [])),
+            kickoff=str(item.get("kickoff") or ""),
             **{"done-when": item.get("done_when", ""), "ready-when": str(item.get("ready_when") or "")},
         )
         for item in triage.get("gates", [])
@@ -2123,6 +2216,8 @@ def _triage_rows(triage: dict[str, Any]) -> tuple[list[dict[str, str]], list[dic
         for item in rows:
             for key, value in item.items():
                 item[key] = check_enum(kind, key, check_value(kind, key, value))
+    for gate in gates:
+        check_gate_title(gate)
     return slices, gates
 
 
@@ -3461,6 +3556,7 @@ def gather_status(
     work_rows = [row for row in state.slices if is_work(row)]
     log_lines = [line for line in state.sections.get("Log", "").splitlines() if line.strip()]
     readiness = gate_states(state, {sid for sid, s in statuses.items() if s == "merged"})
+    holds = close_holds(state, {sid for sid, s in statuses.items() if s == "merged"})
     links = look_at_links(state)
     payload = {
         "slug": state.slug, "status": state.header["status"], "home": state.header["home"],
@@ -3473,7 +3569,8 @@ def gather_status(
         "slices": slices,
         "repos": [{k: v for k, v in r.items() if k != "worktrees"} for r in repos],
         # state: waiting | ready | done; waits_for: what a waiting gate waits for, else "";
-        # look_at: what the user opens (an absolute path, a URL, or the sentence that the slice named none), else ""
+        # look_at: what the user opens (an absolute path, a URL, the sentence that the slice named none, or the
+        # sentence that its path is not there yet), else ""
         "gates": [
             {**g, "open": g["ticked"] != "yes", "state": readiness[g["id"]][0], "waits_for": readiness[g["id"]][1],
              "look_at": look_at_text(g, links.get(g["id"], ""), readiness[g["id"]][0],
@@ -3482,6 +3579,8 @@ def gather_status(
         ],
         # the user's gates that can be done now and are not ticked
         "gates_ready": [g["id"] for g in state.gates if readiness[g["id"]][0] == "ready" and g["owner"] == "user"],
+        # at merged, the user's tasks that hold /roadmap:done (`close_holds`): message 1 while any is open
+        "close_holds": [g["id"] for g in holds],
         "waiting_on_user": waiting_on_user(state, statuses),
         "waiting_later": waiting_later(state, statuses),
         "counts": counts, "next_command": next_command(state, statuses),
@@ -3497,7 +3596,9 @@ def gather_status(
             "blocked": counts["blocked"] - sum(
                 1 for item in slices if item["cut"] is not None and item["cut"]["state"] == "resolving"
             ),
-            "gates": sum(1 for g in state.gates if g["ticked"] != "yes" and g.get("kind") in ("slice", "release")),
+            # the open slice and release gates, and at merged the advisory tasks that hold the close (never one twice)
+            "gates": sum(1 for g in state.gates if g["ticked"] != "yes" and g.get("kind") in ("slice", "release"))
+            + sum(1 for g in holds if g["kind"] == "advisory"),
         },
         "board_url": board_header(state)[0] or None,
         "preview_url": state.header["preview-url"] or None,
@@ -3647,6 +3748,11 @@ def render_mermaid_map(payload: dict[str, Any]) -> str:
                 out.append(f"  {_mermaid_id(g['id'])} -.->|blocks| {_mermaid_id(blocked)}")
     out.append("```")
     return "\n".join(out)
+
+
+def _checklist_free(gate: dict[str, str]) -> str:
+    """The Pre-flight checklist's `blocks:` words for a gate that holds no slice."""
+    return "none, after the release" if parse_ready_when(gate.get("ready-when", ""))[0] == "released" else "done only"
 
 
 def write_map_section(state: State, payload: dict[str, Any]) -> None:
@@ -4394,6 +4500,9 @@ def _plural(n: int, word: str) -> str:
 
 def _where_sentence(slug: str, status: str, payload: dict[str, Any]) -> str:
     words = status_words(status, int(payload.get("tune_round") or 0), payload.get("trunk") or "")
+    holds = payload.get("close_holds") or []
+    if status == "merged" and holds:  # the look waits for the tasks that hold the close (message 1)
+        words = f"merged, waiting for {_plural(len(holds), 'manual task')}"
     work = [item for item in payload["slices"] if item["lane"] != "parked"]
     if status in ("intake", *_PLANNED_STATUSES):
         return f"Roadmap {slug} is {words}, with {_plural(len(work), 'slice')}."
@@ -4406,13 +4515,14 @@ def _where_sentence(slug: str, status: str, payload: dict[str, Any]) -> str:
 
 
 def _next_todo(payload: dict[str, Any], status: str, home: str) -> list[str]:
-    """What the user does now: the gates ready for them, blocked slices, and at merged the look
-    at the trunk that comes before the close."""
+    """What the user does now: the gates ready for them, blocked slices, and at merged either the tasks that hold
+    the close (message 1's count and prompt) or the look at the trunk that comes before it, with the `release`
+    checks `/roadmap:done`'s question lists."""
     titles = {g["id"]: g["title"] for g in payload["gates"]}
     you = payload["you_path"]
     todo = [
         f"{titles.get(item['id'], item['id'])}: {item['done_when']} ("
-        + (f"Look at: {item['look_at'].rstrip('.') if item['look_at'] == LOOK_AT_NO_FILE else item['look_at']}; "
+        + (f"Look at: {item['look_at'].rstrip('.') if item['look_at'].endswith(LOOK_AT_ASK) else item['look_at']}; "
            if item.get("look_at") else "")
         + f"steps in {you}; then /roadmap:status tick {item['id']})"
         for item in payload["waiting_on_user"]
@@ -4430,9 +4540,16 @@ def _next_todo(payload: dict[str, Any], status: str, home: str) -> list[str]:
                 f" `cut {item['id']} done` once you resolved it yourself, or `cut {item['id']} <what to do instead>`"
                 f" (in a fresh session: /roadmap:run cut {item['id']} <reply>)."
             )
-    if status == "merged":
+    holds = payload.get("close_holds") or []
+    if status == "merged" and holds:
+        todo.append(f"{_count_words(len(holds), MESSAGE_1_TASKS)} before you can review it; /roadmap:done waits for"
+                    f" them. In a clean Claude session in {home}, paste: `{MESSAGE_PASTE_YOU.format(you=you)}`")
+    elif status == "merged":
         look = f"the trunk {payload['trunk']}" + (f" ({payload['preview_url']})" if payload.get("preview_url") else "")
         todo.append(f"Look at the result on {look} first. If it needs changes, type /roadmap:tune in {home} instead.")
+        checks = [g["title"] for g in payload["gates"] if g.get("open") and g.get("kind") == "release"]
+        if checks:
+            todo.append(f"The question of /roadmap:done lists the checks to confirm: {'; '.join(checks)}.")
     return todo
 
 
@@ -4629,7 +4746,7 @@ BRIEF_NEXT: dict[str, str] = {
             " each expiry",
     "wave-boundary": "the wave is merged: compile, then the wave boundary",
     "tail": "every slice is merged or parked: compile, then the tail (run §14 step 1 first)",
-    "merged": "print the release stop with its close lines and Next block, and stop",
+    "merged": "print the release stop (the text of kickoff next, word for word), and stop",
     "released": "the roadmap is closed: say so (or that /roadmap:done finishes the close, when locate says"
                 " close_incomplete), and stop",
     "start": "an unknown status: follow the status line of §1",
@@ -4686,11 +4803,20 @@ def _brief_minutes_until(minute: str, clock: float) -> int | None:
     return max(0, math.ceil((moment - clock) / 60))
 
 
+def merged_count(slices: list[dict[str, Any]]) -> tuple[int, int]:
+    """(merged, total) of a status payload's slices: `brief`'s `merged=<m>/<t>` and the closing messages' "<m> of <t>
+    merged". The total counts every slice, parked ones included (a parked slice is never merged)."""
+    return sum(1 for item in slices if item["status"] == "merged"), len(slices)
+
+
 def brief_text(payload: dict[str, Any], reads: dict[str, str], now: float | None = None) -> str:
     """`brief`'s text from one status payload (`gather_status` with the lease): one line each, in this
-    order, a line with nothing to say left out; every free text cut per field. `reads` is `brief_reads()`."""
+    order, a line with nothing to say left out; every free text cut per field. `reads` is `brief_reads()`. The first
+    line counts the merged slices of all of them, the one count of slices no other line gives."""
     clock = time.time() if now is None else now
-    lines = [f"roadmap {payload['slug']} status={payload['status']} wave={payload['wave']} trunk={payload['trunk']}"]
+    merged, total = merged_count(payload["slices"])
+    lines = [f"roadmap {payload['slug']} status={payload['status']} wave={payload['wave']} trunk={payload['trunk']}"
+             f" merged={merged}/{total}"]
     go = payload.get("standing_go") or {}
     if go.get("on"):
         lines.append(f"go: on ({go.get('section')})")
@@ -4795,12 +4921,11 @@ def write_utf8(text: str) -> int:
 # the user's instruction file: docs/roadmap/<slug>.you.md, generated only
 # --------------------------------------------------------------------------
 
-# written as numbered imperative steps, one meaning per word
+# written as numbered imperative steps, one meaning per word; the prompt is the closing messages' own
+# (`MESSAGE_PASTE_YOU`), and the part for the session (`YOU_SESSION`) holds what that prompt leaves out
 YOU_TEMPLATE = """\
 ```text
-Read $path. Guide me through the tasks under "Do now", one at a time. For
-each: say what to do and why, verify its done-when where you can (never print a secret),
-then run its tick line from $home. Stop when nothing is left under "Do now".
+$prompt
 ```
 
 # Roadmap $slug: your tasks
@@ -4808,16 +4933,45 @@ then run its tick line from $home. Stop when nothing is left under "Do now".
 `roadmap_state.py you render` writes this file. Do not edit it. The next render replaces it.
 To work through it, paste the block above into a Claude session.
 
+## For the Claude session that reads this file
+
+$session
+
 ## Waiting on you
 
 $waiting
-$at_merged
 ## Done
 
 $done
 """
+# the guided session is an ordinary session: it runs the state tool in full (`state_command`), never a slash command
+YOU_SESSION = """\
+Run each command below through Bash, as written. `<id>` is the task's id.
+
+1. Work through the tasks under "Do now", one at a time, in their order.
+2. For each task, say what to do and why. Verify its check where that is possible. Never print a secret.
+3. When a task is done, tick it, commit the tick and push it, in place of its `Then type` line:
+   `cd "$home" && $state tick <id> && git add docs/roadmap && git commit -m "Update roadmap $slug" && $state trunk push`
+4. Never run a slash command: this session cannot run one.
+5. After each tick, read this file again: the tick replaced it.
+6. When nothing is left under "Do now", run this command and print the `text` of its output word for word.
+   Then stop.
+   `cd "$home" && $state kickoff next`
+7. If a command of step 3 or 6 fails, show its error, tell the user to type `/roadmap:next` in `$home`, and stop.
+   A task whose check does not pass stays open: tell the user what did not pass, and do not tick it."""
+# a render that does not know roadmap's data folder: every state command needs it (`require_home` reads the
+# installation id there), so the file gives none
+YOU_SESSION_NO_DATA = """\
+1. Work through the tasks under "Do now", one at a time, in their order.
+2. For each task, say what to do and why. Verify its check where that is possible. Never print a secret.
+3. This file gives no state command: its render did not know roadmap's data folder. When a task is done,
+   tell the user to type its `Then type` line.
+4. When nothing is left under "Do now", tell the user to type `/roadmap:next` in `$home`, and stop."""
+# a `release` check under "At the review": no tick line, the close confirms it
+YOU_REVIEW_CONFIRM = "`/roadmap:done` asks about it, and its go confirms it."
 YOU_NOTHING = "Nothing waits on you."
 YOU_NOTHING_NOW = "Nothing to do now. Each task under Later says what it waits for."
+YOU_NOTHING_NOW_REVIEW = "Nothing to do now."
 YOU_NONE_DONE = "No task is done yet."
 YOU_TICK_LOG_RE = re.compile(r"^- (\d{4}-\d{2}-\d{2}) \d{2}:\d{2} gate (\S+) ticked")
 
@@ -4923,16 +5077,6 @@ def _you_absolute_paths(text: str, base: Path) -> str:
     return re.sub(r"\S+", swap, text)
 
 
-def you_whole_close(trunk: str, main_branch: str) -> str:
-    """The At-merged line that says one command closes the roadmap; a trunk that is main has no
-    release step."""
-    steps = "releases, pulls the main checkout" if trunk != main_branch else "pulls the main checkout"
-    return (
-        f"/roadmap:done is the whole close: it {steps}, asks about the prod tag and closes."
-        " /roadgit:release and /roadgit:prod are not needed for a roadmap."
-    )
-
-
 def _you_trunks(root: Path) -> tuple[str, str]:
     try:
         main_branch = gs.detect_main_branch(root) or "main"
@@ -4941,19 +5085,33 @@ def _you_trunks(root: Path) -> tuple[str, str]:
         return "main", "main"
 
 
+def you_session(state: State) -> str:
+    """The task file's part for the session that reads it: the tick, its commit and push as `/roadmap:status tick`
+    makes them, and `kickoff next` once "Do now" is empty, each a full command (`state_command`: this interpreter,
+    this script, the data folder) run from home. A render that does not know the data folder gives no command."""
+    try:
+        command = state_command()
+    except (RoadmapError, OSError):
+        return Template(YOU_SESSION_NO_DATA).substitute(home=state.header["home"])
+    return Template(YOU_SESSION).substitute(home=state.header["home"], state=command, slug=state.slug)
+
+
 def render_you(state: State, root: Path, merged_ids: set[str] | None = None) -> str:
-    """The instruction file's text: the paste-prompt, the open user gates under `Do now`
-    (ready) and `Later` (waiting, each saying what for), each group in the order the slices
-    they hold dispatch, the Close lines from `merged` on, and every ticked gate. `merged_ids`
-    are the merged slices (`local_merged_ids` when omitted)."""
+    """The instruction file's text: the paste-prompt (`MESSAGE_PASTE_YOU`, the closing messages' own), the part for
+    the session that reads it (`you_session`), the open user gates under `Do now` (ready) and `Later` (waiting, each
+    saying what for), each group in the order the slices they hold dispatch, then the open `release` checks under
+    `At the review` (the close confirms them: no tick line), and every ticked gate. `merged_ids` are the merged
+    slices (`local_merged_ids` when omitted)."""
     home = state.header["home"]
     rank = {sid: n for n, sid in enumerate(_dependency_order(state))}
     titles = {row["id"]: row["title"] for row in state.slices}
     open_gates = [g for g in state.gates if g["ticked"] != "yes" and g["owner"] == "user"]
     open_gates.sort(key=lambda g: min((rank.get(sid, len(rank)) for sid in gate_blocks(g)), default=len(rank) + 1))
     readiness = gate_states(state, local_merged_ids(state, root) if merged_ids is None else merged_ids)
-    now = [g for g in open_gates if readiness[g["id"]][0] == "ready"]
-    later = [g for g in open_gates if readiness[g["id"]][0] == "waiting"]
+    # a `release` check is message 2's, never a task of Do now: `/roadmap:done`'s go confirms it
+    review = [g for g in open_gates if g["kind"] == "release"]
+    now = [g for g in open_gates if g["kind"] != "release" and readiness[g["id"]][0] == "ready"]
+    later = [g for g in open_gates if g["kind"] != "release" and readiness[g["id"]][0] == "waiting"]
     base = _you_base(state, root)
     links = look_at_links(state)
     # a cut question waits for the owner; a cut an agent is resolving waits for nobody
@@ -4971,7 +5129,9 @@ def render_you(state: State, root: Path, merged_ids: set[str] | None = None) -> 
             lines.append(f"   - Look at: {look}")
         lines.append(f"   - Holds: {', '.join(held) if held else 'no slice'}.")
         if readiness[gate["id"]][0] == "waiting":
-            lines.append(f"   - Waits for: {readiness[gate['id']][1]}. Do it once that is in.")
+            after = parse_ready_when(gate.get("ready-when", ""))[0] == "released"
+            lines.append(f"   - Waits for: {readiness[gate['id']][1]}. "
+                         + ("Do it after `/roadmap:done`." if after else "Do it once that is in."))
         lines.append("   - Do this:")
         lines += [
             f"     {step}. {_you_absolute_paths(text, base)}"
@@ -4985,46 +5145,32 @@ def render_you(state: State, root: Path, merged_ids: set[str] | None = None) -> 
         ]
         return "\n".join(lines)
 
-    # one numbering across both groups: Later continues where Do now stops
+    def check(number: int, gate: dict[str, str]) -> str:
+        lines = [f"{number}. {gate['title']}"]
+        look = look_at_text(gate, links.get(gate["id"], ""), readiness[gate["id"]][0],
+                            look_at_home(state, gate, base.as_posix()))
+        if look:
+            lines.append(f"   - Look at: {look}")
+        lines += [f"   - Check: {_you_absolute_paths(gate['done-when'], base) or 'no check given'}",
+                  f"   - {YOU_REVIEW_CONFIRM}"]
+        return "\n".join(lines)
+
+    # one numbering across the groups: Later continues where Do now stops, At the review where Later stops
     groups: list[str] = []
     if open_gates or cuts:
         do_now = [_you_cut_entry(n, row, cut) for n, (row, cut) in enumerate(cuts, start=1)]
         do_now += [task(n, g) for n, g in enumerate(now, start=len(cuts) + 1)]
-        groups.append("### Do now\n\n" + ("\n\n".join(do_now) if do_now else YOU_NOTHING_NOW))
+        nothing = YOU_NOTHING_NOW if later else YOU_NOTHING_NOW_REVIEW
+        groups.append("### Do now\n\n" + ("\n\n".join(do_now) if do_now else nothing))
         if later:
             groups.append(
                 "### Later\n\n"
                 + "\n\n".join(task(n, g) for n, g in enumerate(later, start=len(cuts) + len(now) + 1))
             )
+        if review:
+            first = len(cuts) + len(now) + len(later) + 1
+            groups.append("### At the review\n\n" + "\n\n".join(check(n, g) for n, g in enumerate(review, start=first)))
     tasks = groups
-    at_merged = ""
-    if state.header["status"] in ("merged", "tuning"):
-        trunk, main_branch = _you_trunks(root)
-        preview = state.header["preview-url"]
-        look = f"Look at {trunk} first ({preview})." if preview else f"Look at {trunk} first."
-        release = (
-            f"asks once before releasing {trunk} → {main_branch}, then closes" if trunk != main_branch
-            else f"closes; {main_branch} already holds the work"
-        )
-        repo = _main_repo_name(root)
-        whole = you_whole_close(trunk, main_branch)
-        lines = ["## At merged", ""]
-        if state.header.get("home-created") == "yes":
-            # /roadmap:done removes this home and refuses to run inside it
-            main = main_checkout(root).as_posix()
-            lines += [
-                "1. Look at the result. Then type one of the two commands below, each from the folder it names.", "",
-                "```text", f"{look} Then:",
-                f"  Satisfied:      /roadmap:done   ({release})", "  Not satisfied:  /roadmap:tune", whole,
-                f"Type /roadmap:done from the main checkout, {main}; /roadmap:tune from home ({home}).",
-            ]
-        else:
-            lines += [
-                f"1. Look at the result. Then type one of the two commands below, from any checkout of {repo}.", "",
-                "```text", f"{look} Then, from any checkout of {repo} (home is {home}):",
-                f"  Satisfied:      /roadmap:done   ({release})", "  Not satisfied:  /roadmap:tune", whole,
-            ]
-        at_merged = "\n".join([*lines, f"Instructions: {STATE_DIR}/{state.slug}{YOU_SUFFIX}", "```", ""])
     ticked_on: dict[str, str] = {}
     for line in state.sections.get("Log", "").splitlines():
         match = YOU_TICK_LOG_RE.match(line)
@@ -5035,9 +5181,9 @@ def render_you(state: State, root: Path, merged_ids: set[str] | None = None) -> 
         for g in state.gates if g["ticked"] == "yes"
     ]
     text = Template(YOU_TEMPLATE).substitute(
-        path=you_path(root, state.slug).resolve().as_posix(), home=home, slug=state.slug,
-        waiting="\n\n".join(tasks) + "\n" if tasks else YOU_NOTHING + "\n",
-        at_merged=at_merged, done="\n".join(done) if done else YOU_NONE_DONE,
+        prompt=MESSAGE_PASTE_YOU.format(you=you_path(root, state.slug).resolve().as_posix()), slug=state.slug,
+        session=you_session(state), waiting="\n\n".join(tasks) + "\n" if tasks else YOU_NOTHING + "\n",
+        done="\n".join(done) if done else YOU_NONE_DONE,
     )
     return re.sub(r"\n{3,}", "\n\n", text)
 
@@ -5125,6 +5271,140 @@ def todo_tick(text: str, slug: str, slice_id: str) -> tuple[str, list[int]]:
     if not ticked:
         return text, ticked
     return "\n".join(lines) + "\n", ticked
+
+
+# `todo sync`: the follow-up section (the tasks done after the release) and the later section (what leads
+# reported as left over), each line marked like a slice's so a second run finds it
+TODO_PARTS: tuple[str, ...] = ("follow-up", "later")
+LATER_SOURCE_RUN = "run"
+
+
+def todo_heading(slug: str, part: str) -> str:
+    """`## Roadmap <slug>: follow-up` or `## Roadmap <slug>: later`. The colon keeps either from being
+    `## Roadmap <slug>` of `todo_add`, or that heading of another slug."""
+    return f"## Roadmap {slug}: {part}"
+
+
+def follow_up_items(state: State) -> list[dict[str, Any]]:
+    """Every `advisory` gate that waits for `status:released`, ticked or not, in the Gates section's order:
+    its id, title, tick, and the lines indented under it. The steps are the task file's (`_you_steps`, the
+    env-key steps naming home included), but a relative path stays relative: the task file makes it absolute
+    under home, which the close may remove, and `TODOS.md` stands at the repo's root. A step that starts `When:`
+    comes first, then `Do this:` with the other steps numbered, then `Done when:`. Steps that only
+    restate the done-when (`_you_steps_restate`) are left out, so only the done-when line stands."""
+    items: list[dict[str, Any]] = []
+    for gate in state.gates:
+        if gate["kind"] != "advisory" or parse_ready_when(gate["ready-when"])[0] != "released":
+            continue
+        steps = [] if _you_steps_restate(gate) else _you_steps(gate, state)
+        body = [f"  - {step}" for step in steps if step.startswith("When:")]
+        rest = [step for step in steps if not step.startswith("When:")]
+        if rest:
+            body.append("  - Do this:")
+            body += [f"    {number}. {step}" for number, step in enumerate(rest, start=1)]
+        if gate["done-when"].strip():
+            body.append(f"  - Done when: {gate['done-when'].strip()}")
+        items.append({"id": gate["id"], "title": gate["title"], "ticked": gate["ticked"] == "yes", "body": body})
+    return items
+
+
+def parse_later_items(text: str, state: State) -> list[dict[str, Any]]:
+    """The later items of a `--later-from` file: one per line, `<source>: <text>`, where `<source>` is a
+    slice id of this roadmap or the word `run` (a slice named `run` gives the same ids). Blank lines are
+    skipped. Each item's id is `later-<source>-<n>`, `<n>` counting that source's items in file order from
+    1; from tune round r on, `later-<source>-r<r>-<n>`, so a later round never reuses a first round's id.
+    Any line of another shape, an unknown source, an empty text, or an id that is a slice's or a gate's
+    (`todo tick` would take it for that slice) refuses the whole list, the line named."""
+    slice_ids = {row["id"] for row in state.slices}
+    taken = slice_ids | {gate["id"] for gate in state.gates}
+    rounds = int(state.header.get("tune-round") or "0")
+    counts: dict[str, int] = {}
+    items: list[dict[str, Any]] = []
+    for number, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        source, sep, rest = line.partition(": ")
+        where = f"--later-from line {number}"
+        if not sep or not source or source != source.strip():
+            raise RoadmapError(f"{where} is not `<source>: <text>`: {line!r}")
+        if source != LATER_SOURCE_RUN and source not in slice_ids:
+            raise RoadmapError(f"{where}: {source!r} is not a slice id of this roadmap nor `run`: {line!r}")
+        if not rest.strip():
+            raise RoadmapError(f"{where} has an empty text: {line!r}")
+        counts[source] = counts.get(source, 0) + 1
+        ident = f"later-{source}-{f'r{rounds}-' if rounds else ''}{counts[source]}"
+        if ident in taken:
+            raise RoadmapError(f"{where}: its id {ident} is the id of a slice or gate of this roadmap: {line!r}")
+        items.append({"id": ident, "title": rest.strip(), "ticked": False, "body": []})
+    return items
+
+
+def _todo_indent(line: str) -> int:
+    return len(line) - len(line.lstrip(" \t"))
+
+
+def todo_sync(
+    text: str, slug: str, follow_up: list[dict[str, Any]], later: list[dict[str, Any]] | None,
+) -> tuple[str, dict[str, list[str]]]:
+    """Bring the follow-up and later sections of a TODOS text up to date. An item is a marked line
+    `- [ ] <title> (roadmap <slug>: <id>)` with its body indented under it; the lines under it are those
+    directly after it, each non-blank and indented deeper than the item's line. An item whose marker
+    stands anywhere in the text keeps its line and its place: a follow-up item is ticked when its task is
+    (never unticked) and gets its body rewritten when it differs; a later item is left as it is. A new
+    item goes last in its section. A section's heading is written with its first item, after
+    `## Roadmap <slug>` (the later one after the follow-up one) when that stands, else at the end. No
+    other line is touched. `later` None leaves the later section alone. Returns the text, the same object
+    when nothing changed, and the ids `added`, `changed` and `kept`."""
+    lines = text.splitlines()
+    result: dict[str, list[str]] = {"added": [], "changed": [], "kept": []}
+    for part, items in (("follow-up", follow_up), ("later", later or [])):
+        heading = todo_heading(slug, part)
+        for item in items:
+            marker = todo_marker(slug, item["id"])
+            at = next((i for i, line in enumerate(lines) if marker in line), None)
+            if at is not None:
+                if part == "later" or not TODO_RE.match(lines[at]):
+                    result["kept"].append(item["id"])
+                    continue
+                indent = _todo_indent(lines[at])
+                end = at + 1
+                while end < len(lines) and lines[end].strip() and _todo_indent(lines[end]) > indent:
+                    end += 1
+                body = [lines[at][:indent] + line for line in item["body"]]
+                opened = TODO_OPEN_RE.match(lines[at])
+                if (not item["ticked"] or not opened) and lines[at + 1:end] == body:
+                    result["kept"].append(item["id"])
+                    continue
+                if item["ticked"] and opened:
+                    lines[at] = f"{opened.group(1)}[x] {lines[at][opened.end():]}"
+                lines[at + 1:end] = body
+                result["changed"].append(item["id"])
+                continue
+            entry = [f"- [ ] {item['title']} {marker}", *item["body"]]
+            if item["ticked"]:
+                entry[0] = f"- [x] {item['title']} {marker}"
+            start = next((i for i, line in enumerate(lines) if line.strip() == heading), None)
+            if start is None:
+                anchors = [f"## Roadmap {slug}", *([todo_heading(slug, "follow-up")] if part == "later" else [])]
+                anchor = max((i for i, line in enumerate(lines) if line.strip() in anchors), default=None)
+                entry = [heading, *entry]
+                if anchor is None:
+                    if lines and lines[-1].strip():
+                        lines.append("")
+                    lines.extend(entry)
+                    result["added"].append(item["id"])
+                    continue
+                start = anchor
+                entry = ["", *entry]
+            end = next((j for j in range(start + 1, len(lines)) if TODO_SECTION_END_RE.match(lines[j])), len(lines))
+            at = max((j + 1 for j in range(start + 1, end) if lines[j].strip()), default=start + 1)
+            if at < len(lines) and lines[at].strip():  # the next heading: one blank line before it
+                entry.append("")
+            lines[at:at] = entry
+            result["added"].append(item["id"])
+    if not result["added"] and not result["changed"]:
+        return text, result
+    return "\n".join(lines) + "\n", result
 
 
 # --------------------------------------------------------------------------
@@ -5772,6 +6052,14 @@ def build_manifest(
             if gate_id not in derived:
                 raise RoadmapError(f"slice {sid}: handoff names unknown gate {gate_id!r}")
             derived[gate_id].append(sid)
+    for g in state.gates:
+        # a handoff that names a gate makes it a slice gate, and a slice gate may not wait for the release
+        if derived[g["id"]] and parse_ready_when(g.get("ready-when", ""))[0] == "released":
+            raise RoadmapError(
+                f"slice {derived[g['id']][0]}: handoff names gate {g['id']}, which waits for status:released: a slice"
+                f" cannot wait for a task after the release; drop {g['id']} from the handoff's gates, or give the gate"
+                f" another ready-when (set gate {g['id']} ready-when=<value>)"
+            )
     order = topo_order(deps)
     matrix = build_file_matrix(handoffs, repo_of)
     # one integration mechanism: two slices of one other repository that own the same path must
@@ -5823,7 +6111,7 @@ def build_manifest(
         lanes.append(f"{lane}: {', '.join(g['id'] for g in state.gates if g['lane'] == lane)}")
     state.sections["Lanes"] = "\n".join(lanes)
     state.sections["Pre-flight checklist"] = "\n".join(
-        f"- [{'x' if g['ticked'] == 'yes' else ' '}] {g['id']} ({g['owner']}) blocks: {', '.join(gate_blocks(g)) or 'done only'}"
+        f"- [{'x' if g['ticked'] == 'yes' else ' '}] {g['id']} ({g['owner']}) blocks: {', '.join(gate_blocks(g)) or _checklist_free(g)}"
         f" — done when: {g['done-when']}"
         for g in state.gates
     )
@@ -5889,8 +6177,9 @@ def _wave_rows(state: State, payload: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def gate_enforced(gate: dict[str, str]) -> bool:
-    """Only a `slice` gate holds dispatch. Advisory gates are listed, never waited on; release
-    gates are read by the run tail."""
+    """Only a `slice` gate holds dispatch. The run never waits on an advisory gate; the close asks once (one due
+    before the review holds `/roadmap:done`, `close_holds`). Release gates are the review's checks, which
+    `/roadmap:done`'s go confirms."""
     return gate["kind"] == "slice"
 
 
@@ -5920,6 +6209,27 @@ def env_has_key(env_path: Path, key: str) -> bool:
         if sep and name.strip() == key and value.strip().strip("\"'").strip():
             return True
     return False
+
+
+def gate_later(state: State, gate_id: str) -> dict[str, Any]:
+    """`gates later <id>`: an open `advisory` gate waits for the release (`ready-when` status:released).
+    The Log line keeps the value it had, so the move can be read back. A gate already there is left as
+    it is (`moved` false, no Log line); a ticked gate and a `slice` or `release` gate are refused."""
+    gate = gate_row(state, gate_id)
+    if gate["ticked"] == "yes":
+        raise RoadmapError(f"gates later {gate_id}: the gate is ticked; only an open gate moves after the release")
+    if gate["kind"] != "advisory":
+        raise RoadmapError(
+            f"gates later {gate_id}: the gate is kind {gate['kind']}; only an advisory gate moves after the release"
+            + (": a slice gate holds slices the run builds before it" if gate["kind"] == "slice"
+               else ": a release gate is the look at the result before it")
+        )
+    was = gate.get("ready-when", "")
+    if parse_ready_when(was)[0] == "released":
+        return {"id": gate_id, "ready_when": "status:released", "was": was, "moved": False}
+    gate["ready-when"] = "status:released"
+    append_log(state, f"gate {gate_id} later: after the release (ready-when was {was or 'empty'})")
+    return {"id": gate_id, "ready_when": "status:released", "was": was, "moved": True}
 
 
 def auto_tick_gates(state: State, env_path: Path) -> list[str]:
@@ -6132,8 +6442,11 @@ def trunk_sync_fix(root: Path, trunk: str, slug: str, on_trunk: bool) -> dict[st
 # trunk push: the one push of the trunk, with a replay when another machine pushed first
 # --------------------------------------------------------------------------
 
-# the files two machines both append to: a replay keeps both sides' lines (git's union merge)
-UNION_PATHS: tuple[str, ...] = ("TODOS.md", *CHANGELOG_NAMES, f"{WIKI_DIR}/index.md", f"{WIKI_DIR}/log.md")
+# the files two machines both append to: a replay keeps both sides' lines (git's union merge). TODOS.md is not one:
+# git's union writes a last line or a run of four equal lines both sides added only once, so a task could lose its
+# indented lines; it merges as text, and `_resolve_todos_conflict` settles a conflict task by task
+TODOS_FILE = "TODOS.md"
+UNION_PATHS: tuple[str, ...] = (*CHANGELOG_NAMES, f"{WIKI_DIR}/index.md", f"{WIKI_DIR}/log.md")
 PUSH_ATTEMPTS = 3
 TAKEN_OVER = "roadmap {slug} was taken over by {label}: this machine no longer runs it"
 # fetch, rebase and push reach the network or rewrite the tree: git's default 30 seconds is too short
@@ -6277,7 +6590,8 @@ def _replay(root: Path, trunk: str, slug: str, refused: str) -> int:
     reason. A rebase that stops on conflicts goes on when each conflicted path is one the replay settles
     and each is settled: this roadmap's own state file, when the text above its Log merges
     (`_resolve_own_state_conflict`), and `CLAUDE.md` at the root, when the only conflict is its Roadmap
-    sessions section (`_resolve_rules_conflict`). When the commits take this roadmap over (`_replays_takeover`),
+    sessions section (`_resolve_rules_conflict`), and `TODOS.md`, both sides' tasks kept, each with its own lines
+    (`_resolve_todos_conflict`). When the commits take this roadmap over (`_replays_takeover`),
     git never merges the text of its state file itself: the replay's attributes unset `merge` for it, so a commit
     that changed it stops whenever origin changed it too, and `_resolve_own_state_conflict` settles it, the
     taker's machine values kept. Any other rebase that stops is aborted, which puts the
@@ -6330,6 +6644,8 @@ def _replay(root: Path, trunk: str, slug: str, refused: str) -> int:
             # both machines changed the Roadmap sessions section of CLAUDE.md (two roadmaps' `rules install`):
             # origin's section, with this roadmap's change made again
             RULES_FILE: lambda: _resolve_rules_conflict(root, slug),
+            # both machines changed the same place in TODOS.md (two roadmaps' tasks at its end): both kept, task by task
+            TODOS_FILE: lambda: _resolve_todos_conflict(root),
         }
         while rebased.returncode != 0:
             conflicted = _changed_paths(["diff", "--diff-filter=U"], root)
@@ -6366,16 +6682,17 @@ def _split_log(text: str) -> tuple[str, list[str]] | None:
     return "\n".join(lines[:at]) + "\n", _raw_log_lines("\n".join(lines[at + 1:]))
 
 
-def _merge_above_log(root: Path, base: str, ours: str, theirs: str) -> str | None:
-    """`git merge-file` of three texts (the text above a state file's Log, or `CLAUDE.md` outside its Roadmap sessions
-    section): the merged text, or None on a conflict or a failure."""
+def _merge_above_log(root: Path, base: str, ours: str, theirs: str, union: bool = False) -> str | None:
+    """`git merge-file` of three texts (the text above a state file's Log, `CLAUDE.md` outside its Roadmap sessions
+    section, or `TODOS.md` a task to a line, with `union`: both sides' lines of a conflict kept, ours first): the
+    merged text, or None on a conflict or a failure."""
     with tempfile.TemporaryDirectory(prefix="roadmap-merge-") as folder:
         paths = []
         for name, text in (("ours", ours), ("base", base), ("theirs", theirs)):
             path = Path(folder) / name
             _write_text(path, text, "\n")
             paths.append(str(path))
-        merged = gs._git(["merge-file", "-p", *paths], root)
+        merged = gs._git(["merge-file", "-p", *(["--union"] if union else []), *paths], root)
     return merged.stdout if merged.returncode == 0 else None
 
 
@@ -6575,6 +6892,55 @@ def _resolve_rules_conflict(root: Path, slug: str) -> bool:
     return gs._git(["add", "--", RULES_FILE], root).returncode == 0
 
 
+def _todos_units(text: str, mark: str) -> str:
+    """`text` a task to a line, for `git merge-file`: each line that is neither indented nor blank (a task, a heading)
+    with the blank lines above it and the indented lines under it, joined by `mark`. Blank lines at the end are one
+    line of their own."""
+    units: list[str] = []
+    blank: list[str] = []
+    lines = text.split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    for line in lines:
+        if not line.strip():
+            blank.append(line)
+        elif line[:1] in (" ", "\t") and units:
+            units[-1], blank = mark.join([units[-1], *blank, line]), []
+        else:
+            units.append(mark.join([*blank, line]))
+            blank = []
+    if blank:
+        units.append(mark.join(blank))
+    return "".join(unit + "\n" for unit in units)
+
+
+def _resolve_todos_conflict(root: Path) -> bool:
+    """A replay stopped on `TODOS.md` because both sides changed the same place in it (two roadmaps' `todo sync` or
+    `todo add` at its end). Merged as git's union merge would, origin's side (stage 2) before the replayed commit
+    (stage 3), but a task at a time (`_todos_units`): a task keeps the indented lines under it even when both sides
+    added the same last line or the same run of lines. A task that both sides changed, or that one side changed right
+    next to the other side's new lines (a tick on the file's last task), is kept in both versions, as git's union
+    merge kept both versions of a line. A base that is missing (both sides added the file) is empty text. Written
+    with the file's line ends and staged: True. A side that deleted the file, or a file that is not UTF-8, is left as
+    it stands: False, and the caller aborts the replay."""
+    texts = [_stage_text(root, stage, TODOS_FILE) for stage in (1, 2, 3)]
+    base, up, replayed = texts[0] or "", texts[1], texts[2]
+    if up is None or replayed is None:
+        return False
+    mark = f"<todos line {secrets.token_hex(16)}>"
+    if any(mark in text for text in (base, up, replayed)):
+        return False
+    merged = _merge_above_log(root, *(_todos_units(text, mark) for text in (base, up, replayed)), union=True)
+    if merged is None:
+        return False
+    try:
+        _, newline = _read_text_keep_newline(root / TODOS_FILE)
+    except UnicodeDecodeError:
+        return False
+    _write_text(root / TODOS_FILE, merged.replace(mark, "\n"), newline)
+    return gs._git(["add", "--", TODOS_FILE], root).returncode == 0
+
+
 def _continue_rebase(root: Path, attributes: Path) -> subprocess.CompletedProcess[str]:
     """`git rebase --continue` after `_replay` settled each conflicted path, with the replay's union attributes and
     the replayed commit's own message (no editor)."""
@@ -6597,8 +6963,9 @@ def trunk_push(root: Path, trunk: str, slug: str) -> dict[str, Any]:
     unpushed commit changes another roadmap's state file. When origin rejects the push (another machine
     pushed first), the unpushed commits are replayed onto `origin/<trunk>` (`_replay`) and pushed again,
     `PUSH_ATTEMPTS` pushes at most; a refusal while origin did not move fails at once with git's reason.
-    The replay settles two conflicts itself: Log lines both sides added to this roadmap's state file, and two
-    changes of the Roadmap sessions section of `CLAUDE.md`, where both roadmaps' lines are kept. A takeover
+    The replay settles three conflicts itself: Log lines both sides added to this roadmap's state file, two
+    changes of the Roadmap sessions section of `CLAUDE.md`, where both roadmaps' lines are kept, and tasks both
+    sides added at one place in `TODOS.md`, each kept with its own indented lines. A takeover
     replayed over a change the old machine pushed in between keeps none of that machine's values: the taker's
     worktrees, ports, lead ids, board and integration worktree stand, a pause of the old machine goes, and a
     standing go it switched on is switched off again. Any
@@ -8571,11 +8938,37 @@ def processes_to_stop(
     return sorted(stop.values(), key=lambda p: p.pid), sorted(holders, key=lambda p: p.pid)
 
 
+LONG_PREFIX = "\\\\?\\"  # Windows extended-length form: no 260-character limit, no normalisation
+LONG_UNC_PREFIX = LONG_PREFIX + "UNC\\"
+
+
+def _long_path(path: str) -> str:
+    """On Windows, the extended-length form of `path` made absolute: a drive path gets `\\\\?\\` in
+    front, `\\\\server\\share\\x` gives `\\\\?\\UNC\\server\\share\\x`, a path already in that form
+    is kept. Elsewhere `path` unchanged."""
+    if os.name != "nt" or path.startswith(LONG_PREFIX):
+        return path
+    full = os.path.abspath(path)
+    if full.startswith("\\\\"):
+        return LONG_UNC_PREFIX + full[2:]
+    return LONG_PREFIX + full
+
+
+def _plain_path(path: str) -> str:
+    """`path` without the Windows extended-length prefix; elsewhere unchanged."""
+    if os.name != "nt" or not path.startswith(LONG_PREFIX):
+        return path
+    if path.startswith(LONG_UNC_PREFIX):
+        return "\\\\" + path[len(LONG_UNC_PREFIX):]
+    return path[len(LONG_PREFIX):]
+
+
 def _nested_git_dir(folder: Path) -> Path | None:
-    """The first `.git` directory anywhere under `folder` (a worktree holds a `.git` file)."""
-    for current, dirnames, _ in os.walk(folder):
+    """The first `.git` directory anywhere under `folder` (a worktree holds a `.git` file). The
+    walk goes through `_long_path`: a plain walk on Windows stops without a word at 260 characters."""
+    for current, dirnames, _ in os.walk(_long_path(str(folder))):
         if ".git" in dirnames:
-            return Path(current) / ".git"
+            return Path(_plain_path(current)) / ".git"
     return None
 
 
@@ -8624,8 +9017,10 @@ RMTREE_HAS_ONEXC = sys.version_info >= (3, 12)  # shutil.rmtree(onexc=) is 3.12+
 
 def _rmtree_once(folder: Path) -> str | None:
     """One pass at deleting `folder`, clearing read-only bits on the way. None when it is gone,
-    else the first path that could not be deleted."""
+    else the first path that could not be deleted, in its plain form. The delete goes through
+    `_long_path`, so a path past 260 characters on Windows is deleted, not reported as locked."""
     failed: list[str] = []
+    target_path = _long_path(str(folder))
 
     def retry(func: Callable[..., Any], path: str, exc: BaseException) -> None:
         try:
@@ -8635,14 +9030,14 @@ def _rmtree_once(folder: Path) -> str | None:
             func(path)
         except OSError:
             if not failed:
-                failed.append(Path(path).as_posix())
+                failed.append(Path(_plain_path(path)).as_posix())
     if RMTREE_HAS_ONEXC:
-        shutil.rmtree(folder, onexc=retry)
+        shutil.rmtree(target_path, onexc=retry)
     else:  # `onexc` is 3.12+; `onerror` passes (func, path, exc_info) instead of the exception
-        shutil.rmtree(folder, onerror=lambda func, path, info: retry(func, path, info[1]))
-    if not folder.exists():
+        shutil.rmtree(target_path, onerror=lambda func, path, info: retry(func, path, info[1]))
+    if not Path(target_path).exists():
         return None
-    return failed[0] if failed else folder.as_posix()
+    return failed[0] if failed else Path(_plain_path(str(folder))).as_posix()
 
 
 def delete_leftover(folder: Path, sleep: Callable[[float], None] = time.sleep) -> str | None:
@@ -10939,9 +11334,10 @@ KICKOFF_KEYS: tuple[str, ...] = (
     "repo_block", "repo_line", "repo_path", "repo_trunk", "state",
     "implementer_model", "reviewer_model", "evaluator_model", "plan_check_model",
     "implementer_agent", "implementer_tools_clause", "tools_line", "owning_home", "look_at", "report_path", "early_reads",
-    "recheck_files", "recheck_commits",
+    "recheck_files", "recheck_commits", "answers_path",
 )
-# the agent each kickoff starts, by kind: its report file is `<runfiles>/report-<agent name>.md`
+# the agent each kickoff starts, by kind: its report file is `<runfiles>/report-<agent name>.md`, the file of the
+# user's answers for it `<runfiles>/answers-<agent name>.md`
 KICKOFF_AGENT_ROLES = {
     "planner": "planner", "recheck": "planner", "cut": "cut", "merge-forward": "merge-forward", "integrator": "integrator", "librarian": "librarian",
 }
@@ -11196,9 +11592,13 @@ def kickoff_vars(
     def report_path(name: str) -> str:
         return (runfiles / f"report-{name}.md").as_posix()
 
+    def agent_files(name: str) -> dict[str, str]:
+        """The agent's report file and the file of the user's answers for it, both in the hand-off folder."""
+        return {"report_path": report_path(name), "answers_path": (runfiles / f"answers-{name}.md").as_posix()}
+
     if kind == "integrator":
         target = integration_target(state, Path(home) if Path(home).is_dir() else root)
-        variables["report_path"] = report_path(agent_name("integrator", str(target["wave"])))
+        variables.update(agent_files(agent_name("integrator", str(target["wave"]))))
         order = wave_order(state)
         notes = ", ".join(f"{WIKI_DIR}/raw/????-??-??-{sid}-*.md" for sid in order) or "none"
         variables.update({
@@ -11221,13 +11621,13 @@ def kickoff_vars(
         variables.update({
             "compile_skill": skill.as_posix(), "wiki_script": script, "raw_notes": str(wiki["raw_notes"]),
             "wave": state.header["wave"] or "1",
-            "report_path": report_path(agent_name("librarian", state.header["wave"] or "1")),
+            **agent_files(agent_name("librarian", state.header["wave"] or "1")),
         })
     if not slice_id:
         return variables
-    variables["report_path"] = report_path(
+    variables.update(agent_files(
         agent_name(KICKOFF_AGENT_ROLES[kind], slice_id) if kind in KICKOFF_AGENT_ROLES else f"lead-{slice_id}"
-    )
+    ))
     row = slice_row(state, slice_id)
     handoff = handoff or {}
     owning_home = home
@@ -11604,7 +12004,8 @@ def _report_folder(variables: dict[str, str]) -> None:
     """The agent writes its report into the hand-off folder at once: rendering its kickoff creates it. A render
     is a launch, so the report an earlier agent of that name left (parsed when it arrived) is removed: the new
     agent's Write never meets an unread file, and a reply naming the path without a fresh write finds none.
-    Only that one file, only inside a runfiles folder; a file that cannot be removed (a lock) is left."""
+    Only that one file, only inside a runfiles folder; a file that cannot be removed (a lock) is left. The agent's
+    answers file stays: an answer outlives a relaunch, and the close removes the folder (`runfiles_clear`)."""
     if not variables["report_path"]:
         return
     report = Path(variables["report_path"])
@@ -11671,7 +12072,7 @@ NEXT_HEADER = "Next, in a clean session: /clear here, or a new session in {where
 # /roadmap:done from the main checkout: the session in home cannot be the one cleared
 NEXT_HEADER_NEW = "Next, in a new session in {where}"
 # a running roadmap with nothing open: done finishes the tail first, tune would refuse
-DONE_FINISH = "/roadmap:done   (finishes the run's last steps and stops at merged, where you choose: tune or close)"
+DONE_FINISH = "/roadmap:done   (finishes the run's last steps and stops at merged with the closing message)"
 
 
 def _done_from(state: State, root: Path, payload: dict[str, Any]) -> str:
@@ -11683,39 +12084,421 @@ def _done_from(state: State, root: Path, payload: dict[str, Any]) -> str:
     return home
 
 
-# the note on every Folder line of the merged hand-off: the block is printed from home whatever
-# folder the session is in (status and done run from any checkout), so it never says "here"
-CLOSE_FOLDER_NOTE = "a clean session there: /clear if this session is already in it, else a new session"
+# --------------------------------------------------------------------------
+# the closing messages: what `kickoff next` prints at merged (1 or 2) and released (3)
+# --------------------------------------------------------------------------
+# Each line shape is a constant, so a test and the texts pin the same words. A slot without data drops its line
+# (or its clause); no placeholder text is ever printed.
+
+# `close facts --from <file>`: the tail's facts, one Log line per call holding a JSON object; the last such line
+# wins as a whole, so a tune round's tail replaces every fact of the round before. `log` refuses the prefix.
+CLOSE_FACTS_LOG = "close facts: "
+CLOSE_FACTS_LOG_RE = re.compile(LOG_STAMP + r"close facts: (\{.*\})$")
+CLOSE_FACTS_KEYS: tuple[str, ...] = ("tests", "review", "reason")
+CLOSE_REVIEW_MAX = 5
+# the orchestrator's `log` line for a worktree the close or the tail kept: `kept worktree <path>: <reason>`
+KEPT_WORKTREE_LOG_RE = re.compile(LOG_STAMP + r"kept worktree (.+?)(?:: .*)?$")
+
+MESSAGE_RESULT = "**Result**"
+MESSAGE_SLICES = "- **Slices:** {merged} of {total} merged{repos}{parked}"
+MESSAGE_SLICES_REPOS = ", in {repos}"
+MESSAGE_SLICES_REPO = "`{name}` ({merged})"
+MESSAGE_SLICES_PARKED = ", {parked} parked"
+MESSAGE_TESTS = "- **Tests:** {tests}"
+MESSAGE_LEFT_OVER = '- **Left over:** {what}, none blocking. Details: `TODOS.md`, under "{section}"'
+MESSAGE_LEFT_OVER_FOLDERS = "- **Left over:** {what}, none blocking. `/roadmap:done` names them."
+MESSAGE_DASHBOARD = "- **Dashboard:** {url}"
+MESSAGE_OPEN = "Open a clean Claude session in `{folder}` and paste this:"
+# the guided session's prompt (message 1, and the other statuses' block); the messages put it in backticks
+MESSAGE_PASTE_YOU = 'Read {you} and guide me through the tasks under "Do now", one at a time.'
+MESSAGE_TRUNK = "the trunk `{trunk}`"
+MESSAGE_MAIN = "`{main}`"
+
+# the clause of message 1's first line that names the hold; the board's Close card prints it alone
+MESSAGE_1_HOLD = "{tasks} before you can review it."
+MESSAGE_1_HEAD = "**{name} is built and merged into {where}, and every check passes. " + MESSAGE_1_HOLD + "**"
+MESSAGE_1_TASKS = ("1 manual task needs you", "{n} manual tasks need you")
+MESSAGE_1_NEXT = "**Next: do these with Claude**"
+MESSAGE_1_BOARD = "Each card on the dashboard turns done as its task is ticked: {url}"
+MESSAGE_1_THEN = "When all are done, Claude tells you {slug} is ready to review."
+
+MESSAGE_2_HEAD = ("**{name} is ready for your review. It is merged into the trunk `{trunk}` and every check passes."
+                  " Nothing is live yet.**")
+MESSAGE_2_HEAD_MAIN = "**{name} is ready for your review. It is merged into `{main}` and every check passes.**"
+MESSAGE_2_STEP_1 = "**Step 1: review the preview**"
+MESSAGE_2_STEP_1_RESULT = "**Step 1: review the result** on {where}"
+MESSAGE_2_STEP_2 = "**Step 2: choose**, in a clean session in `{folder}`"
+MESSAGE_2_STEP_2_EACH = "**Step 2: choose**, each in a clean session in the folder it names"
+MESSAGE_2_DONE = "- **It looks right:** {folder}type `/roadmap:done`. {what}"
+MESSAGE_2_TUNE = ("- **It needs changes:** {folder}type `/roadmap:tune` for one more round of fixes."
+                  " You then come back to this message.")
+MESSAGE_2_IN = "in `{folder}`, "
+MESSAGE_2_CLOSES = "It closes the roadmap; the work is already on main."
+MESSAGE_2_RELEASES_ONE = "It asks once, then releases the trunk `{trunk}` to `{main}` (this may deploy your live site)."
+MESSAGE_2_RELEASES_TWO = "It asks once, then releases both repositories to main (this may deploy your live site)."
+MESSAGE_2_RELEASES_MANY = "It asks once, then releases the {n} repositories to main (this may deploy your live site)."
+MESSAGE_2_RECOMMENDED = "Recommended: `/roadmap:done` if the {what} looks right{because}."
+MESSAGE_2_BECAUSE = ", because {reason}"
+
+MESSAGE_3_HEAD_NONE = "**{name} is closed. It was built on `{main}`, so there was no release.**"
+MESSAGE_3_HEAD_ONE = "**{name} is released to `{main}`, and the roadmap is closed.**"
+MESSAGE_3_HEAD_TWO = "**{name} is released to main in both repositories, and the roadmap is closed.**"
+MESSAGE_3_HEAD_MANY = "**{name} is released to main in the {n} repositories, and the roadmap is closed.**"
+MESSAGE_3_TASKS = "**Follow-up tasks**"
+MESSAGE_3_REMAIN = ("1 task remains", "{n} tasks remain")
+MESSAGE_3_REMAIN_LIVE = "{remain} now that the release is live. {already}"
+MESSAGE_3_REMAIN_NO_RELEASE = "{remain}. {already}"
+MESSAGE_3_ALREADY = ('It is already in `TODOS.md`, under "{section}".', 'They are already in `TODOS.md`, under "{section}".')
+MESSAGE_3_TASK = "{n}. {title}"
+MESSAGE_3_TASK_WHEN = "{n}. {title}: {when}"
+MESSAGE_3_WHEN = "**When you want to do them**"
+MESSAGE_3_PASTE = ('Read {folder}/TODOS.md and guide me through the tasks under "{section}", one at a time.'
+                   " Tick each one when it is done.")
+MESSAGE_3_DASHBOARD = ("**Dashboard:** {url} shows the finished roadmap. Use **Save a copy** there to keep it;"
+                       " it shuts down after you close the tab.")
+
+# the other statuses' block, after the paste line(s): the count of the task file's "Do now" tasks, and its prompt
+NEXT_YOU_FIRST = ("1 manual task needs you first", "{n} manual tasks need you first")
+NEXT_YOU_FIRST_LINE = "{tasks}. In a clean Claude session in `{home}`, paste:"
 
 
-def close_choices(state: State, root: Path, payload: dict[str, Any]) -> list[str]:
-    """The hand-off at merged: one opening line, then two separate choices, tune or done, each
-    with what it does, a `Folder:` line and a `Type:` line. The folder ends its line, so a long
-    path that wraps loses nothing after it. Every `Folder` line carries the one note
-    `CLOSE_FOLDER_NOTE`, true from whatever folder the block is printed in."""
-    home = Path(state.header["home"]).as_posix()
+def _count_words(n: int, shapes: tuple[str, str]) -> str:
+    """`shapes[0]` for one, `shapes[1]` with `{n}` for any other number."""
+    return shapes[0] if n == 1 else shapes[1].format(n=n)
+
+
+def _and_list(items: list[str]) -> str:
+    """`a`, `a and b`, `a, b and c`."""
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+
+
+def parse_close_facts(text: str) -> dict[str, Any]:
+    """A `close facts --from` file: lines `tests: <text>` (one at most), `review: <text>` (CLOSE_REVIEW_MAX at most)
+    and `reason: <text>` (one at most), in any order, blank lines skipped. Any other line, a second `tests` or
+    `reason`, a review line past the limit or an empty text refuses the whole file, the line named; each text takes
+    a free value's check (`check_free_value`). A reason is kept without a leading "because" and one final period."""
+    facts: dict[str, Any] = {"tests": "", "review": [], "reason": ""}
+    for number, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        key, sep, value = line.strip().partition(":")
+        where = f"close facts --from line {number}"
+        if not sep or key not in CLOSE_FACTS_KEYS:
+            raise RoadmapError(f"{where} is not `tests: <text>`, `review: <text>` or `reason: <text>`: {line!r}")
+        value = value.strip()
+        if key == "reason":
+            value = re.sub(r"^because\b\s*", "", value, flags=re.IGNORECASE)
+            value = value[:-1].rstrip() if value.endswith(".") else value
+        if not value:
+            raise RoadmapError(f"{where} has an empty text: {line!r}")
+        value = check_free_value(value, where)
+        if key == "review":
+            if len(facts["review"]) == CLOSE_REVIEW_MAX:
+                raise RoadmapError(f"{where}: a review line past the {CLOSE_REVIEW_MAX} a message shows: {line!r}")
+            facts["review"].append(value)
+        elif facts[key]:
+            raise RoadmapError(f"{where}: a second `{key}` line; give one: {line!r}")
+        else:
+            facts[key] = value
+    return facts
+
+
+def close_facts_record(state: State, facts: dict[str, Any]) -> dict[str, Any]:
+    """Write one set of facts (`parse_close_facts`) as one Log line; it replaces every set before it."""
+    append_log(state, CLOSE_FACTS_LOG + json.dumps(facts, ensure_ascii=False))
+    return facts
+
+
+def close_facts(state: State) -> dict[str, Any]:
+    """The last set `close facts` wrote, else empty values: `{tests, review, reason}`. A line whose object does not
+    parse, or holds another shape, is ignored."""
+    found: dict[str, Any] = {"tests": "", "review": [], "reason": ""}
+    for line in state.sections.get("Log", "").splitlines():
+        match = CLOSE_FACTS_LOG_RE.match(line)
+        if not match:
+            continue
+        try:
+            data = json.loads(match.group(2))
+        except ValueError:
+            continue
+        if (isinstance(data, dict) and set(data) == set(CLOSE_FACTS_KEYS) and isinstance(data["tests"], str)
+                and isinstance(data["reason"], str) and isinstance(data["review"], list)
+                and all(isinstance(item, str) for item in data["review"])):
+            found = {"tests": data["tests"], "review": data["review"][:CLOSE_REVIEW_MAX], "reason": data["reason"]}
+    return found
+
+
+def later_open_items(state: State, root: Path) -> int:
+    """The unticked items of home's `TODOS.md` under `## Roadmap <slug>: later`, read now: the `- [ ]` lines at the
+    section's top indent, marked or not. No file or no section: 0."""
+    path = _you_base(state, root) / "TODOS.md"
+    try:
+        lines = path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    except OSError:
+        return 0
+    heading = todo_heading(state.slug, "later")
+    start = next((i for i, line in enumerate(lines) if line.strip() == heading), None)
+    if start is None:
+        return 0
+    end = next((j for j in range(start + 1, len(lines)) if TODO_SECTION_END_RE.match(lines[j])), len(lines))
+    items = [(_todo_indent(line), bool(TODO_OPEN_RE.match(line))) for line in lines[start + 1:end] if TODO_RE.match(line)]
+    if not items:
+        return 0
+    top = min(indent for indent, _ in items)
+    return sum(1 for indent, unticked in items if indent == top and unticked)
+
+
+def kept_folders(state: State) -> list[str]:
+    """The paths of the Log's `kept worktree <path>: <reason>` lines whose folder still exists, each once."""
+    paths: list[str] = []
+    for line in state.sections.get("Log", "").splitlines():
+        match = KEPT_WORKTREE_LOG_RE.match(line)
+        if match and match.group(2) not in paths and Path(match.group(2)).is_dir():
+            paths.append(match.group(2))
+    return paths
+
+
+def _answering_board(state: State) -> str:
+    """The recorded board's address when it answers (`board_alive`, as `next` checks it), else "": never started.
+    At `released` with no board in the header (`board freeze` cleared it), the board of the Log's last
+    `board frozen <url>` line, while it answers as frozen (`board_frozen_alive`)."""
+    url = board_header(state)[0]
+    if not url and state.header["status"] == "released":
+        url = board_frozen_url(state)
+        return url if url and board_frozen_alive(url, state.slug) else ""
+    return url if url and board_alive(url, state.slug) else ""
+
+
+def _close_trunks(root: Path, payload: dict[str, Any]) -> tuple[str, str]:
+    """(trunk, main) of this repository: the status payload's, else read from git."""
     if payload.get("trunk") and payload.get("main_branch"):
-        trunk, main = payload["trunk"], payload["main_branch"]
-    else:
-        trunk, main = _you_trunks(root)
-    done_from = _done_from(state, root, payload)
+        return payload["trunk"], payload["main_branch"]
+    return _you_trunks(root)
+
+
+def release_repos(state: State, root: Path, payload: dict[str, Any]) -> list[dict[str, str]]:
+    """The repositories `/roadmap:done` releases, `{name, trunk, main}`: each whose trunk is not its main. This one
+    first (`_close_trunks`), then each Repos row that received a merge in this roadmap (a slice of its lane is
+    `merged` in the payload, as `/roadmap:done` §3 asks; a row whose slices were all parked releases nothing): its
+    `trunk` cell, and its main read from its home, else its main checkout, else `main` (the state file stores no main
+    of another repository). An empty trunk cell is no release."""
+    out: list[dict[str, str]] = []
+    trunk, main = _close_trunks(root, payload)
     if trunk != main:
-        done_what = (f"Or release and close: asks once, then releases the trunk {trunk} to {main}"
-                     " (this may deploy your live site) and closes the roadmap.")
+        out.append({"name": _main_repo_name(_you_base(state, root)), "trunk": trunk, "main": main})
+    merged_in = {item.get("repo") for item in payload.get("slices") or [] if item.get("status") == "merged"}
+    for repo in state.repos:
+        if repo["name"] not in merged_in:
+            continue
+        where = next((Path(p) for p in (repo["home"], repo["path"]) if p and Path(p).is_dir()), None)
+        try:
+            other_main = (gs.detect_main_branch(where) if where is not None else "") or "main"
+        except (gs.GitStateError, OSError):
+            other_main = "main"
+        if repo["trunk"] and repo["trunk"] != other_main:
+            out.append({"name": repo["name"], "trunk": repo["trunk"], "main": other_main})
+    return out
+
+
+def _result_lines(state: State, root: Path, payload: dict[str, Any]) -> list[str]:
+    """The Slices and Tests lines of the Result part, each only with data. Slices: `merged_count`, then the merged
+    count per repository when more than one has merged slices (this one first, named by its main checkout's folder),
+    then the parked ones."""
+    lines: list[str] = []
+    slices = payload.get("slices") or []
+    merged, total = merged_count(slices)
+    if total:
+        own = _main_repo_name(_you_base(state, root))
+        per_repo: dict[str, int] = {}
+        for item in sorted(slices, key=lambda s: bool(s.get("repo"))):
+            if item["status"] == "merged":
+                name = item.get("repo") or own
+                per_repo[name] = per_repo.get(name, 0) + 1
+        repos = MESSAGE_SLICES_REPOS.format(repos=_and_list(
+            [MESSAGE_SLICES_REPO.format(name=name, merged=n) for name, n in per_repo.items()]
+        )) if len(per_repo) > 1 else ""
+        parked = sum(1 for item in slices if item["status"] == "parked")
+        lines.append(MESSAGE_SLICES.format(
+            merged=merged, total=total, repos=repos, parked=MESSAGE_SLICES_PARKED.format(parked=parked) if parked else "",
+        ))
+    tests = close_facts(state)["tests"]
+    if tests:
+        lines.append(MESSAGE_TESTS.format(tests=tests))
+    return lines
+
+
+def _left_over_line(state: State, root: Path) -> str:
+    items, folders = later_open_items(state, root), len(kept_folders(state))
+    item_words = _count_words(items, ("1 item", "{n} items"))
+    folder_words = _count_words(folders, ("1 folder", "{n} folders"))
+    section = todo_heading(state.slug, "later")[3:]
+    if items and folders:
+        return MESSAGE_LEFT_OVER.format(what=f"{item_words} and {folder_words}", section=section)
+    if items:
+        return MESSAGE_LEFT_OVER.format(what=item_words, section=section)
+    if folders:
+        return MESSAGE_LEFT_OVER_FOLDERS.format(what=folder_words)
+    return ""
+
+
+def _parts(*parts: list[str]) -> str:
+    """The message's parts, each a list of lines, a blank line between two; an empty part is left out."""
+    return "\n\n".join("\n".join(part) for part in parts if part)
+
+
+def _close_you(state: State, root: Path, payload: dict[str, Any]) -> str:
+    home = Path(state.header["home"])
+    return payload.get("you_path") or you_path(home if home.is_dir() else root, state.slug).resolve().as_posix()
+
+
+def close_message_one(state: State, root: Path, payload: dict[str, Any], holds: list[str]) -> str:
+    """Message 1: merged, and a task holds the close (`close_holds`). The task file's prompt, never a list."""
+    trunk, main = _close_trunks(root, payload)
+    home = Path(state.header["home"]).as_posix()
+    where = MESSAGE_TRUNK.format(trunk=trunk) if trunk != main else MESSAGE_MAIN.format(main=main)
+    head = MESSAGE_1_HEAD.format(
+        name=state.slug[:1].upper() + state.slug[1:], where=where, tasks=_count_words(len(holds), MESSAGE_1_TASKS),
+    )
+    result = [line for line in [*_result_lines(state, root, payload), _left_over_line(state, root)] if line]
+    board = _answering_board(state)
+    return _parts(
+        [head],
+        [MESSAGE_RESULT, *result] if result else [],
+        [MESSAGE_1_NEXT, MESSAGE_OPEN.format(folder=home)],
+        [f"`{MESSAGE_PASTE_YOU.format(you=_close_you(state, root, payload))}`"],
+        [*([MESSAGE_1_BOARD.format(url=board)] if board else []), MESSAGE_1_THEN.format(slug=state.slug)],
+    )
+
+
+def message_one_hold(count: int) -> str:
+    """Message 1's clause on the hold alone: `2 manual tasks need you before you can review it.`"""
+    return MESSAGE_1_HOLD.format(tasks=_count_words(count, MESSAGE_1_TASKS))
+
+
+def message_two_step_one(state: State, root: Path, payload: dict[str, Any]) -> str:
+    """Message 2's Step 1 head line: the preview's when the header has one, else the result's on the trunk (or main)."""
+    if state.header["preview-url"]:
+        return MESSAGE_2_STEP_1
+    trunk, main = _close_trunks(root, payload)
+    return MESSAGE_2_STEP_1_RESULT.format(
+        where=MESSAGE_TRUNK.format(trunk=trunk) if trunk != main else MESSAGE_MAIN.format(main=main))
+
+
+def message_two_choices(state: State, root: Path, payload: dict[str, Any]) -> list[str]:
+    """Message 2's Step 2: where to type, then done (what it releases) and tune, each with its folder when the two
+    differ. Local git only (`release_repos`, `_done_from`), never the board: the board's Close card prints it too."""
+    releases = release_repos(state, root, payload)
+    if not releases:
+        what = MESSAGE_2_CLOSES
+    elif len(releases) == 1:
+        what = MESSAGE_2_RELEASES_ONE.format(trunk=releases[0]["trunk"], main=releases[0]["main"])
+    elif len(releases) == 2:
+        what = MESSAGE_2_RELEASES_TWO
     else:
-        done_what = f"Or close: {main} already holds the work, so this only closes the roadmap."
+        what = MESSAGE_2_RELEASES_MANY.format(n=len(releases))
+    home, done_from = Path(state.header["home"]).as_posix(), _done_from(state, root, payload)
+    if done_from == home:
+        return [MESSAGE_2_STEP_2.format(folder=home), MESSAGE_2_DONE.format(folder="", what=what),
+                MESSAGE_2_TUNE.format(folder="")]
+    return [MESSAGE_2_STEP_2_EACH, MESSAGE_2_DONE.format(folder=MESSAGE_2_IN.format(folder=done_from), what=what),
+            MESSAGE_2_TUNE.format(folder=MESSAGE_2_IN.format(folder=home))]
 
-    def folder(path: str) -> str:
-        return f"  Folder ({CLOSE_FOLDER_NOTE}): {path}"
 
-    return [
-        f"The work is merged into the trunk {trunk}. Choose one of these two:",
-        "Either improve it: one more round of fixes to what this roadmap built, on the same board, ending back here.",
-        folder(home), "  Type: /roadmap:tune",
-        "",
-        done_what,
-        folder(done_from), "  Type: /roadmap:done",
+def close_message_two(state: State, root: Path, payload: dict[str, Any]) -> str:
+    """Message 2: merged, nothing holds the close. The review (the preview, the open `release` checks, the tail's
+    review points), then tune or done, then the recommendation."""
+    trunk, main = _close_trunks(root, payload)
+    name = state.slug[:1].upper() + state.slug[1:]
+    head = (MESSAGE_2_HEAD.format(name=name, trunk=trunk) if trunk != main
+            else MESSAGE_2_HEAD_MAIN.format(name=name, main=main))
+    facts = close_facts(state)
+    board = _answering_board(state)
+    result = [*_result_lines(state, root, payload), *([MESSAGE_DASHBOARD.format(url=board)] if board else [])]
+    preview = state.header["preview-url"]
+    step_1 = [message_two_step_one(state, root, payload), *([preview] if preview else [])]
+    step_1 += [
+        f"- {g['title']}: {g['done-when'].strip()}" if g["done-when"].strip() else f"- {g['title']}"
+        for g in state.gates if g["kind"] == "release" and g["ticked"] != "yes"
     ]
+    step_1 += [f"- {point}" for point in facts["review"]]
+    step_2 = message_two_choices(state, root, payload)
+    because = MESSAGE_2_BECAUSE.format(reason=facts["reason"]) if facts["reason"] else ""
+    return _parts(
+        [head],
+        [MESSAGE_RESULT, *result] if result else [],
+        step_1,
+        step_2,
+        [MESSAGE_2_RECOMMENDED.format(what="preview" if preview else "result", because=because)],
+    )
+
+
+def _close_folder(state: State, root: Path) -> str:
+    """Where the session after the close opens: home, or the main checkout when intake made home (the close
+    removes it) or home is gone."""
+    home = Path(state.header["home"])
+    if state.header.get("home-created") == "yes" or not home.is_dir():
+        return main_checkout(home if home.is_dir() else root).as_posix()
+    return home.as_posix()
+
+
+def close_message_three(state: State, root: Path, payload: dict[str, Any]) -> str:
+    """Message 3: released. The release (or that there was none), then the open after-release tasks, already in
+    `TODOS.md`, and the prompt that works through them; the board's line when it answers."""
+    name = state.slug[:1].upper() + state.slug[1:]
+    releases = release_repos(state, root, payload)
+    if not releases:
+        head = MESSAGE_3_HEAD_NONE.format(name=name, main=_close_trunks(root, payload)[1])
+    elif len(releases) == 1:
+        head = MESSAGE_3_HEAD_ONE.format(name=name, main=releases[0]["main"])
+    elif len(releases) == 2:
+        head = MESSAGE_3_HEAD_TWO.format(name=name)
+    else:
+        head = MESSAGE_3_HEAD_MANY.format(name=name, n=len(releases))
+    tasks = [g for g in state.gates if g["kind"] == "advisory" and g["ticked"] != "yes"
+             and parse_ready_when(g["ready-when"])[0] == "released"]
+    section = todo_heading(state.slug, "follow-up")[3:]
+    board = _answering_board(state)
+    dashboard = [MESSAGE_3_DASHBOARD.format(url=board)] if board else []
+    if not tasks:
+        return _parts([head], dashboard)
+    remain = _count_words(len(tasks), MESSAGE_3_REMAIN)
+    listed: list[str] = []
+    for number, gate in enumerate(tasks, start=1):
+        when = next((step[len("When:"):].strip() for step in _you_steps(gate, state) if step.startswith("When:")), "")
+        when = when[:-1].rstrip() if when.endswith(".") else when
+        listed.append(MESSAGE_3_TASK_WHEN.format(n=number, title=gate["title"], when=when) if when
+                      else MESSAGE_3_TASK.format(n=number, title=gate["title"]))
+    folder = _close_folder(state, root)
+    return _parts(
+        [head],
+        [MESSAGE_3_TASKS, (MESSAGE_3_REMAIN_LIVE if releases else MESSAGE_3_REMAIN_NO_RELEASE).format(
+            remain=remain, already=MESSAGE_3_ALREADY[len(tasks) > 1].format(section=section)), *listed],
+        [MESSAGE_3_WHEN, MESSAGE_OPEN.format(folder=folder)],
+        [f"`{MESSAGE_3_PASTE.format(folder=folder, section=section)}`"],
+        dashboard,
+    )
+
+
+def _close_hold_ids(state: State, root: Path, payload: dict[str, Any]) -> list[str]:
+    """The payload's `close_holds`; a payload without it (an old call shape) reads them from the slices it has,
+    else from local refs (`local_merged_ids`)."""
+    if "close_holds" in payload:
+        return list(payload["close_holds"])
+    slices = payload.get("slices")
+    merged = ({item["id"] for item in slices if item["status"] == "merged"} if slices is not None
+              else local_merged_ids(state, root))
+    return [g["id"] for g in close_holds(state, merged)]
+
+
+def next_message(state: State, root: Path, payload: dict[str, Any]) -> int:
+    """Which message `kickoff next` prints: 1 at merged while a task holds the close, 2 at merged otherwise, 3 at
+    released (also while the close is not finished), 0 (the `Next, in a clean session` block) at any other status."""
+    status = state.header["status"]
+    if status == "released":
+        return 3
+    if status == "merged":
+        return 1 if _close_hold_ids(state, root, payload) else 2
+    return 0
 
 
 def next_paste_lines(state: State, root: Path, payload: dict[str, Any]) -> list[str]:
@@ -11723,10 +12506,11 @@ def next_paste_lines(state: State, root: Path, payload: dict[str, Any]) -> list[
     every slice is settled (else `/roadmap:intake`); setup to running and tuning ->
     `/roadmap:run`, with `tick <ids>` for the ready slice gates while running; a running
     roadmap with nothing open -> `/roadmap:done`, which finishes the tail and stops at merged;
-    released -> `/roadmap:intake` for new work. Merged prints `close_choices` instead."""
+    an unknown status (`next_command` none) -> `/roadmap:intake` for new work. Merged and
+    released print a closing message instead (`next_message`)."""
     status = state.header["status"]
     command = payload.get("next_command") or next_command(state, {})
-    if status == "released" or command == "none":
+    if command == "none":
         return ["/roadmap:intake   (new work)"]
     if status == "intake":
         return [f"/roadmap:setup {state.slug}" if command == "/roadmap:setup" else "/roadmap:intake"]
@@ -11741,32 +12525,30 @@ def next_paste_lines(state: State, root: Path, payload: dict[str, Any]) -> list[
 
 
 def next_block(state: State, root: Path, payload: dict[str, Any]) -> str:
-    """The hand-off block every phase end prints under `Next:`: where to open the clean
-    session, the line(s) to paste (at merged, the either/or of `close_choices`), and one
-    `Yours first:` line per ready user gate."""
+    """What every phase end prints under `Next:`. At merged and released, the closing message `next_message`
+    picks; at any other status, where to open the clean session and the line(s) to paste, then, while a user
+    task is ready, how many and the task file's prompt (`NEXT_YOU_FIRST_LINE`, `MESSAGE_PASTE_YOU`)."""
+    message = next_message(state, root, payload)
+    if message == 1:
+        return close_message_one(state, root, payload, _close_hold_ids(state, root, payload))
+    if message == 2:
+        return close_message_two(state, root, payload)
+    if message == 3:
+        return close_message_three(state, root, payload)
     home = Path(state.header["home"])
-    status = state.header["status"]
-    released = status == "released"
     command = payload.get("next_command") or next_command(state, {})
-    # the close removes a home intake created: the next session opens in the main checkout
-    if released and (state.header.get("home-created") == "yes" or not home.is_dir()):
-        where = main_checkout(home if home.is_dir() else root).as_posix()
-    elif not released and status != "intake" and command == "/roadmap:done":
-        where = _done_from(state, root, payload)
-    else:
-        where = home.as_posix()
-    at_close = status == "merged"
-    if at_close:
-        lines = close_choices(state, root, payload)
-    else:
-        header = NEXT_HEADER if where == home.as_posix() or released else NEXT_HEADER_NEW
-        lines = [header.format(where=where), *(f"  {line}" for line in next_paste_lines(state, root, payload))]
-    if not released:
-        you = payload.get("you_path") or you_path(home if home.is_dir() else root, state.slug).resolve().as_posix()
-        titles = {g["id"]: g["title"] for g in state.gates}
-        yours = [f"Yours first: {titles[gid]} — {you}" for gid in payload.get("gates_ready", []) if gid in titles]
-        # under the choices, a blank line keeps them from reading as part of the second choice
-        lines += ([""] if at_close and yours else []) + yours
+    where = (_done_from(state, root, payload) if state.header["status"] != "intake" and command == "/roadmap:done"
+             else home.as_posix())
+    header = NEXT_HEADER if where == home.as_posix() else NEXT_HEADER_NEW
+    lines = [header.format(where=where), *(f"  {line}" for line in next_paste_lines(state, root, payload))]
+    # what the task file's "Do now" holds: the ready user tasks, never a `release` check (`render_you`)
+    kinds = {g["id"]: g["kind"] for g in state.gates}
+    ready = [gid for gid in payload.get("gates_ready", []) if gid in kinds and kinds[gid] != "release"]
+    if ready:
+        lines += [
+            NEXT_YOU_FIRST_LINE.format(tasks=_count_words(len(ready), NEXT_YOU_FIRST), home=home.as_posix()),
+            f"  `{MESSAGE_PASTE_YOU.format(you=_close_you(state, root, payload))}`",
+        ]
     return "\n".join(lines)
 
 
@@ -12445,7 +13227,7 @@ def _record_look_at(state: State, slice_id: str, parsed: dict[str, Any]) -> bool
         if not look_at_value_ok(value):
             refused.append(f"{entry['gate']} (value refused)")
             continue
-        append_log(state, f"look-at {entry['gate']}: {value}")
+        append_log(state, f"look-at {entry['gate']}: {_look_at_in_home(state, slice_id, value)}")
         accepted.add(entry["gate"])
     without = [gate["id"] for gate in look_at_gates(state, slice_id) if gate["id"] not in accepted]
     if without or refused:
@@ -12454,6 +13236,29 @@ def _record_look_at(state: State, slice_id: str, parsed: dict[str, Any]) -> bool
             parts.append("not recorded: " + ", ".join(refused))
         append_log(state, f"link gap {slice_id}: " + "; ".join(parts))
     return bool(accepted or without or refused)
+
+
+def _look_at_in_home(state: State, slice_id: str, value: str) -> str:
+    """The Log value of a lead's checked look-at path: for a slice of another repository whose home is
+    known, the absolute path under that home (forward slashes, `./` dropped), so a gate that waits for
+    slices of several repositories still points into the right one. A slice of the owning repository, a
+    home that is empty or not absolute, a URL and `none` keep the value as the lead gave it."""
+    if value == LOOK_AT_NONE or LOOK_AT_URL_RE.fullmatch(value):
+        return value
+    try:
+        name = slice_repo(slice_row(state, slice_id))
+    except RoadmapError:
+        return value
+    repo = next((r for r in state.repos if r["name"] == name), None) if name else None
+    home = repo["home"].replace("\\", "/").rstrip("/") if repo is not None else ""
+    if not home or not LOOK_AT_ABSOLUTE_RE.match(home):
+        return value
+    rel = value.replace("\\", "/")
+    rel = rel[2:] if rel.startswith("./") else rel
+    try:
+        return check_free_value(f"{home}/{rel}", "look-at")
+    except RoadmapError:
+        return value
 
 
 # --------------------------------------------------------------------------
@@ -12727,6 +13532,25 @@ BOARD_SCRIPT = Path(__file__).resolve().parent / "roadmap_board.py"
 BOARD_START_TIMEOUT = 15.0
 BOARD_NO_LINE = "board did not report its startup line"
 BOARD_STDERR_TAIL = 4000  # characters of the board's stderr a failed start reports, its last ones
+BOARD_FOLDER = "board"  # the board's folder in the data folder: its working folder, and its frozen views
+BOARD_FOLDER_NO_DATA = "roadmap-board"  # the same folder in the temp folder, when no data folder is known
+
+
+def board_dir() -> Path:
+    """The board's folder, created: `<data>/board`, or `<temp>/roadmap-board` when no data folder is known (a
+    hand-run command without `--data`). Never home and never a checkout: the board runs here, so Windows can
+    remove home while it runs, and `board freeze` writes the final view here."""
+    try:
+        folder = data_dir() / BOARD_FOLDER
+    except RoadmapError:
+        folder = Path(tempfile.gettempdir()) / BOARD_FOLDER_NO_DATA
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def board_frozen_file(folder: Path, slug: str) -> Path:
+    """Where `board freeze` leaves a roadmap's final view: `<board folder>/<slug>-frozen.json`."""
+    return folder / f"{slug}-frozen.json"
 
 
 def read_startup_line(stream: IO[str], timeout: float) -> dict[str, Any]:
@@ -12820,44 +13644,75 @@ def board_build() -> str:
     return digest.hexdigest()[:16]
 
 
-def board_build_of(url: str, slug: str, timeout: float = 2.0) -> str | None:
-    """The `build` the board at `url` names in `/api/state`: the string; "" when it answers with this slug and
-    names none (a board of an older version: a definite other build); None when the answer cannot be read (a
-    timeout, a refused connection, bad JSON, another slug): unknown, never a reason to replace. Proxies are
-    bypassed, as in `board_alive`."""
-    target = (url if url.endswith("/") else url + "/") + "api/state"
+# the board's own path for the tools' checks (`board_alive`, `board_build_of`): it never counts as an open tab
+BOARD_CHECK_PATH = "api/alive"
+
+
+def _board_answer(url: str, timeout: float) -> str | None:
+    """The body of the board's 200 answer to its check path (BOARD_CHECK_PATH); a board of an older build, which
+    answers that path 404, is asked `api/state` instead (it counts no tabs). None when neither answers 200 (a
+    timeout, a refused connection, another error). Proxies are bypassed: the board is on 127.0.0.1."""
+    base = url if url.endswith("/") else url + "/"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    try:
-        with opener.open(target, timeout=timeout) as response:
-            body = response.read().decode("utf-8", errors="replace")
-            if response.status != 200 or f'"{slug}"' not in body:
-                return None
-            data = json.loads(body)
-            if not isinstance(data, dict):
-                return None
-            build = data.get("build")
-            return build if isinstance(build, str) else ""
-    except (OSError, ValueError, http.client.HTTPException):
+    for path in (BOARD_CHECK_PATH, "api/state"):
+        try:
+            with opener.open(base + path, timeout=timeout) as response:
+                if response.status != 200:
+                    return None
+                return response.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            if exc.code == 404 and path == BOARD_CHECK_PATH:
+                continue
+            return None
+        except (OSError, ValueError, http.client.HTTPException):
+            return None
+    return None
+
+
+def board_build_of(url: str, slug: str, timeout: float = 2.0) -> str | None:
+    """The `build` the board at `url` names (`_board_answer`): the string; "" when it answers with this slug and
+    names none (a board of an older version: a definite other build); None when the answer cannot be read (a
+    timeout, a refused connection, bad JSON, another slug): unknown, never a reason to replace."""
+    body = _board_answer(url, timeout)
+    if body is None or f'"{slug}"' not in body:
         return None
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    build = data.get("build")
+    return build if isinstance(build, str) else ""
 
 
 def board_alive(url: str, slug: str, timeout: float = 2.0, pid: int | None = None) -> bool:
-    """`GET <url>api/state` answers 200 and its body holds `"<slug>"`, quotes included. With
-    `pid`, the body is also a JSON object whose `pid` (the server's own) equals it. Proxies
-    are bypassed: the board is on 127.0.0.1."""
-    target = (url if url.endswith("/") else url + "/") + "api/state"
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    try:
-        with opener.open(target, timeout=timeout) as response:
-            body = response.read().decode("utf-8", errors="replace")
-            if response.status != 200 or f'"{slug}"' not in body:
-                return False
-            if pid is None:
-                return True
-            data = json.loads(body)
-            return isinstance(data, dict) and type(data.get("pid")) is int and data["pid"] == pid
-    except (OSError, ValueError, http.client.HTTPException):
+    """The board at `url` answers its check path (`_board_answer`) and the body holds `"<slug>"`, quotes
+    included. With `pid`, the body is also a JSON object whose `pid` (the server's own) equals it."""
+    body = _board_answer(url, timeout)
+    if body is None or f'"{slug}"' not in body:
         return False
+    if pid is None:
+        return True
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return False
+    return isinstance(data, dict) and type(data.get("pid")) is int and data["pid"] == pid
+
+
+def board_frozen_alive(url: str, slug: str, timeout: float = 2.0) -> bool:
+    """The board at `url` answers its check path for this slug and says every roadmap it shows is frozen. An older
+    board, which names no `frozen`, never is."""
+    body = _board_answer(url, timeout)
+    if body is None or f'"{slug}"' not in body:
+        return False
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return False
+    return isinstance(data, dict) and data.get("frozen") is True
 
 
 BOARD_HOSTS = ("127.0.0.1", "localhost", "::1")
@@ -13002,7 +13857,11 @@ def _board_start_locked(state: State, port: int | None) -> dict[str, Any]:
             time.sleep(0.1)
     if not BOARD_SCRIPT.is_file():
         raise RoadmapError("roadmap_board.py not found next to roadmap_state.py")
-    command = [sys.executable, str(BOARD_SCRIPT), "--state", str(state.path)]
+    state_path = Path(state.path).resolve()
+    folder = board_dir()
+    # home comes as an argument, never as the working folder: no handle in home between polls
+    command = [sys.executable, str(BOARD_SCRIPT), "--state", str(state_path), "--root", str(state_path.parents[2]),
+               "--board-dir", str(folder)]
     if port is not None:
         command += ["--port", str(port)]
     options: dict[str, Any] = {}
@@ -13014,7 +13873,7 @@ def _board_start_locked(state: State, port: int | None) -> dict[str, Any]:
         options["start_new_session"] = True
     proc = subprocess.Popen(
         command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        encoding="utf-8", errors="replace", **options,
+        encoding="utf-8", errors="replace", cwd=str(folder), **options,
     )
     assert proc.stdout is not None and proc.stderr is not None
     try:
@@ -13060,6 +13919,73 @@ def board_stop(state: State) -> dict[str, Any]:
     append_log(state, "board stopped")
     save_state(state)
     return {"stopped": stopped}
+
+
+BOARD_FREEZE_TIMEOUT_S = 30.0  # the board's last read of the roadmap, its closing message and the file
+BOARD_FROZEN_LOG_RE = re.compile(r"^- \d{4}-\d{2}-\d{2} \d{2}:\d{2} board frozen (\S+)$")
+
+
+def board_frozen_url(state: State) -> str:
+    """The address of the Log's last `board frozen <url>` line, when `board_url_ok` takes it; else ""."""
+    for line in reversed(state.sections.get("Log", "").splitlines()):
+        match = BOARD_FROZEN_LOG_RE.match(line.strip())
+        if match:
+            return match.group(1) if board_url_ok(match.group(1)) else ""
+    return ""
+
+
+def board_freeze_request(url: str, slug: str, timeout: float = BOARD_FREEZE_TIMEOUT_S) -> dict[str, Any]:
+    """`POST <url>api/freeze?slug=<slug>`: the board reads the roadmap once more, refuses unless its state file
+    reads `released`, writes the final view to its folder and serves only that from then on. The board's own
+    answer `{"frozen": true, "file": ...}`, or `{"frozen": false, "why": ...}` (its refusal, or no answer)."""
+    target = (url if url.endswith("/") else url + "/") + "api/freeze?" + urllib.parse.urlencode({"slug": slug})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    request = urllib.request.Request(target, data=b"", method="POST")
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            body = response.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        exc.close()
+        try:
+            data = json.loads(body)
+        except ValueError:
+            data = None
+        why = data.get("why") if isinstance(data, dict) else None
+        return {"frozen": False, "why": why if isinstance(why, str) and why else f"the board at {url} answered {exc.code}"}
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        return {"frozen": False, "why": f"the board at {url} does not answer: {exc}"}
+    try:
+        data = json.loads(body)
+    except ValueError:
+        data = None
+    if not isinstance(data, dict) or data.get("frozen") is not True or not isinstance(data.get("file"), str):
+        return {"frozen": False, "why": f"the board at {url} gave no frozen view"}
+    return {"frozen": True, "file": data["file"]}
+
+
+def board_freeze(state: State) -> dict[str, Any]:
+    """`board freeze`, from home once the status is `released` and before the close removes anything: the recorded
+    board writes the final view to `<board folder>/<slug>-frozen.json` and from then on reads that file only
+    (`board_freeze_request`). On its answer the header's `board-url` and `board-pid` are cleared and `board frozen
+    <url>` is logged, in one save: the closed header names no local server (the Log keeps the line), and `board stop` then
+    signals nothing. `{"frozen": true, "url", "file"}`, or `{"frozen": false, "why"}` (the close goes on). A second
+    call finds the board by the Log's `board frozen` line, asks it again and changes nothing."""
+    url = board_header(state)[0]
+    recorded = bool(url)
+    if not url:
+        url = board_frozen_url(state)
+    if not url:
+        return {"frozen": False, "why": "no board is recorded in the state file"}
+    answer = board_freeze_request(url, state.slug)
+    if not answer["frozen"]:
+        return answer
+    if recorded:
+        state.header["board-url"] = ""
+        state.header["board-pid"] = ""
+        append_log(state, f"board frozen {url}")
+        save_state(state)
+    return {"frozen": True, "url": url, "file": answer["file"]}
 
 
 def _root(cwd: Path) -> Path:
@@ -13474,19 +14400,34 @@ def build_parser() -> argparse.ArgumentParser:
     sc = sub.add_parser("screens", help="each repo slice's settled scope and open questions", parents=[common])
     sc.add_argument("--text", action="store_true", help="also return the screens as text")
     sc.add_argument("--id", dest="ident", default=None, help="only this slice")
-    td = sub.add_parser("todo", help="add the triage's slices to TODOS.md, or tick one slice's lines", parents=[common])
-    td.add_argument("action", choices=("add", "tick"))
+    td = sub.add_parser(
+        "todo", help="add the triage's slices to TODOS.md, tick one slice's lines, or sync the follow-up and later"
+        " sections", parents=[common],
+    )
+    td.add_argument("action", choices=("add", "tick", "sync"))
     td.add_argument("ident", nargs="?", default=None, help="slice id (tick)")
     td.add_argument("--from", dest="source", default=None, help="triage JSON path (add)")
+    td.add_argument("--later-from", dest="later_from", default=None,
+                    help="sync: the left-over items, one per line, `<slice id or run>: <text>`")
+    cl = sub.add_parser(
+        "close", help="facts --from <file>: the tail's tests, review points and reason for the closing messages",
+        parents=[common],
+    )
+    cl.add_argument("action", choices=("facts",))
+    cl.add_argument("--from", dest="source", required=True,
+                    help="lines `tests: <text>` (one), `review: <text>` (5 at most), `reason: <text>` (one)")
     tl = sub.add_parser("tail", help="paths: the tail's closing commit, only the paths that exist", parents=[common])
     tl.add_argument("action", choices=("paths",))
     tl.add_argument("--note", default=None, help="the raw note tail step 4 wrote, if any")
     sub.add_parser("collisions", help="rename slices whose feature branch already exists", parents=[common])
     gt = sub.add_parser(
-        "gates", help="auto-tick: tick open slice gates whose env key is in .env; ready: announce newly ready gates",
+        "gates", help="auto-tick: tick open slice gates whose env key is in .env; ready: announce newly ready gates;"
+        " later <id>: move an open advisory gate after the release",
         parents=[common],
     )
-    gt.add_argument("action", choices=("auto-tick", "ready"), help="auto-tick, or ready: announce gates that just became ready")
+    gt.add_argument("action", choices=("auto-tick", "ready", "later"),
+                    help="auto-tick, ready: announce gates that just became ready, or later: move one gate after the release")
+    gt.add_argument("ident", nargs="?", default=None, help="gate id (later)")
     pk = sub.add_parser("plan-check", help="did the planner leave a spec and a valid plan?", parents=[common])
     pk.add_argument("ident", help="slice id")
     bl = sub.add_parser("baseline", help="capture the trunk's known failures, or compare a run against them", parents=[common])
@@ -13542,9 +14483,9 @@ def build_parser() -> argparse.ArgumentParser:
     cr.add_argument("--out", required=True, help="prompt: the prompt file; run: the result file (prompt beside it)")
     cr.add_argument("--timeout-min", dest="timeout_min", type=float, default=15.0, help="run: give up after N minutes")
     cr.add_argument("--again", action="store_true", help="run: start a new attempt, whatever the record says")
-    bd = sub.add_parser("board", help="start or stop the roadmap board, or check it on a throwaway roadmap",
+    bd = sub.add_parser("board", help="start, stop or freeze the roadmap board, or check it on a throwaway roadmap",
                         parents=[common])
-    bd.add_argument("action", choices=("start", "stop", "selftest"))
+    bd.add_argument("action", choices=("start", "stop", "freeze", "selftest"))
     bd.add_argument("--port", type=int, default=None, help="start: the port to ask the board for")
     mo = sub.add_parser("models", help="the model and agent type each kind of agent is started on",
                         parents=[common])
@@ -13793,6 +14734,11 @@ def _dispatch(args: argparse.Namespace, cwd: Path) -> dict[str, Any]:
         append_log(state, check_log_text(text))
         save_state(state)
         return {"path": state.path.as_posix(), "ok": True}
+    if args.command == "close":  # facts: from home, one Log line that replaces every set before it
+        require_home(state, root)
+        result = close_facts_record(state, parse_close_facts(read_from_file(cwd, args.source, "close facts --from")))
+        save_state(state)
+        return result
     if args.command == "models":  # set | machine: from home, one Log line
         if args.machine:
             raise RoadmapError("--machine goes with models show")
@@ -13978,6 +14924,8 @@ def _dispatch(args: argparse.Namespace, cwd: Path) -> dict[str, Any]:
                 out = Path(args.out)
                 _write_text(out if out.is_absolute() else cwd / out, text, "\n")
             result = {"kind": args.kind, "text": text, "out": args.out}
+        if status_payload is not None:  # next: which message it printed (1, 2, 3; 0 for the other statuses)
+            result["message"] = next_message(state, root, status_payload)
         facts = early_plan_facts(state, root, args.ident) if args.kind == "planner" and args.ident else None
         if facts is not None:  # a later wave's planner: the heads it read, written once the render is out
             append_log(state, early_plan_log_line(args.ident, facts))
@@ -14048,6 +14996,24 @@ def _dispatch(args: argparse.Namespace, cwd: Path) -> dict[str, Any]:
             append_log(state, f"todo: {len(added['added'])} added, {len(added['marked'])} marked")
             save_state(state)
             return {"path": todo_path.as_posix(), **added}
+        if args.action == "sync":
+            if args.ident is not None or args.source:
+                raise RoadmapError("todo sync takes no slice id and no --from; the left-over items come with --later-from")
+            later = None
+            if args.later_from:
+                source = Path(args.later_from)
+                later = parse_later_items(
+                    (source if source.is_absolute() else cwd / source).read_text(encoding="utf-8-sig"), state,
+                )
+            new_text, synced = todo_sync(text, state.slug, follow_up_items(state), later)
+            written = new_text is not text
+            if written:
+                _write_text(todo_path, new_text, newline)
+                append_log(state, f"todo sync: {len(synced['added'])} added, {len(synced['changed'])} changed")
+                save_state(state)
+            return {"path": todo_path.as_posix(), **synced, "written": written}
+        if args.later_from:
+            raise RoadmapError(f"todo {args.action} takes no --later-from; todo sync does")
         if args.ident is None:
             raise RoadmapError("todo tick needs a slice id")
         slice_row(state, args.ident)
@@ -14078,6 +15044,15 @@ def _dispatch(args: argparse.Namespace, cwd: Path) -> dict[str, Any]:
             if new_text != text:
                 _write_text(todo_path, new_text, newline)
         return {"renamed": renamed, "remote_checked": remote}
+    if args.command == "gates" and (args.action == "later") != (args.ident is not None):
+        raise RoadmapError("gates later takes one gate id; auto-tick and ready take none")
+    if args.command == "gates" and args.action == "later":
+        require_home(state, root)
+        result = gate_later(state, args.ident)
+        if result["moved"]:
+            save_state(state)
+            you_write(state, root)
+        return result
     if args.command == "gates" and args.action == "ready":
         require_home(state, root)
         payload = gather_status(root, args.slug, None, use_gh=True)
@@ -14205,10 +15180,10 @@ def _dispatch(args: argparse.Namespace, cwd: Path) -> dict[str, Any]:
         return remove_worktrees(state, root, trunk)
     if args.command == "board":
         require_home(state, root)
-        if args.action == "stop":
+        if args.action in ("stop", "freeze"):
             if args.port is not None:
                 raise RoadmapError("--port goes with board start")
-            return board_stop(state)
+            return board_stop(state) if args.action == "stop" else board_freeze(state)
         return board_start(state, args.port)
     raise RoadmapError(f"unknown command {args.command}")
 

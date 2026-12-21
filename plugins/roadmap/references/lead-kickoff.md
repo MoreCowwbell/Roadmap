@@ -6,7 +6,8 @@ code and it merges your PR once checks are green. You report once, at the end.
 Where you work
 - Your cwd resets to the home checkout on every call. Every shell command you run starts
   with `cd "$worktree" && `; every file path you read or write is absolute under `$worktree`,
-  except your report file `$report_path` (the last step). Never touch `$home` or any other worktree.
+  except your report file `$report_path` (the last step) and the answers file `$answers_path`, which you
+  only read. Never touch `$home` or any other worktree.
 - Every command and path in this prompt is filled in for you: run each exactly as written.
 - Run every check in the foreground with a long timeout (a full suite can take many minutes),
   never in the background, and never end your turn while a job you started is still running:
@@ -80,7 +81,12 @@ Finish
 $look_at
 5. Write exactly this block with the Write tool to `$report_path`, then reply with exactly two
    lines as the last thing you say: `report: $report_path` and `status: <the block's status>`.
-   If that file cannot be written, reply with the block itself instead:
+   If the Write tool refuses your report file, from that refusal on never write it another way:
+   no shell command, no other tool, no other file name. Keep your failed-attempt lines, and
+   reply once, in place of the two lines and as the last thing you say: start the reply with the
+   block below, then write a line `## Attempts` and those lines under it, so a reply cut short
+   loses attempt lines, never the block. The orchestrator saves that reply as your report file.
+   The block:
 
     ## Lead report
     - slice: $id
@@ -104,5 +110,9 @@ Stop list
   report. Check a key by name only: `grep -c '^KEY=' .env`. This binds your subagents too.
 - A bug that survives three distinct fix attempts, or a plan step that cannot be done as
   written: stop, commit what is green, report `status: blocked` with the evidence.
+- Before you report `status: blocked`, here or in step 5, read `$answers_path` when that file
+  exists: the orchestrator writes the user's answers there, one dated line each. An answer there
+  that settles what blocks you is followed: note it in your checklist and go on. Otherwise report
+  `blocked`. Never write that file.
 - If an advisor tool is offered to you, call it at two moments only: when you are stuck on a
   stop-list case, and before your lead report.

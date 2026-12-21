@@ -24,13 +24,13 @@ The one command to remember is `/roadmap:intake`. Every step ends by naming what
 
 1. **`/roadmap:intake`** is a chat, one question at a time. Bring your to-do list or just talk. Roadmap agrees the scope with you, asks which branch to build on, and cuts the work into slices, each with a one-line description, the slices it depends on, and any gate (a step only you can take, such as adding a live payment key). Say `go` and it plans every slice.
 2. **`/roadmap:run`** builds, in a session started in bypass mode (see [What you need](#what-you-need)). The orchestrator dispatches the slices in waves (batches built one after the other), in dependency order, merges the finished ones as their checks turn green, and stops when everything is merged. Watch it on the board; it tells you the moment a gate of yours is ready.
-3. **`/roadmap:done`** asks you once, releases the work to main and closes the roadmap. Want one more pass first? `/roadmap:tune` adds a round of fixes on the same board.
+3. **`/roadmap:done`** asks you once, after your review and manual tasks, releases the work to main and closes the roadmap. Want one more pass first? `/roadmap:tune` adds a round of fixes on the same board.
 
 Lost, or back after a crash, a closed terminal or tokens that ran out? Type `/roadmap:next`: it says where things stand and what to type.
 
 ## What's built in
 
-**A live board.** You should never have to ask how it is going. A local, read-only page shows every slice as a card in one of five columns, from Planning to Merged, with its lead's heartbeat, its progress, its dependencies, and a gate of yours outlined in orange the moment it is ready. Above the columns, every agent running now (leads and their helpers, planners, the integrator, the librarian) with its last sign of life, and a merge of the wave step by step.
+**A live board.** You should never have to ask how it is going. A local, read-only page shows every slice as a card in one of five columns, from Planning to Merged, with its lead's heartbeat, its progress, its dependencies, and a gate of yours outlined in orange the moment it is ready. Above the columns, every agent running now (leads and their helpers, planners, the integrator, the librarian) with its last sign of life, and a merge of the wave step by step. **Save a copy** keeps it after the close.
 
 **Plans first, through superpowers.** A build is only as good as its plan, and the superpowers plugin already settles specs and plans well, so roadmap builds on it rather than reinventing it. Intake uses its brainstorming to settle each slice with you, and a planner agent per slice writes the spec and the step-by-step plan with it before any code exists.
 

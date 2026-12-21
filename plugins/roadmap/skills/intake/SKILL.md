@@ -301,8 +301,18 @@ context's line cap.
    > `<KEY> in .env`. Gates get a `ready_when`: `merged:<id>` naming the slice whose merge
    > makes the step possible, when there is one (it writes the runbook, the migration or the
    > page the user acts on), never a slice the gate blocks; empty when the user can do it at
-   > once. A `release` gate's empty value means the roadmap's merge. Give `concurrency` only
-   > when the user named a number. Output JSON in the triage.json shape below.
+   > once. A `release` gate's empty value means the roadmap's merge. A manual task that needs
+   > the release to be live (a deploy, a backfill, a data repair) and that neither a slice nor
+   > the review needs is kind `advisory` with `ready_when` `status:released`; a task the user
+   > must do before the review stays `advisory` with one of the values above. A `release` gate never takes `status:released`: a check that needs the
+   > live release is such a task instead. A `release` gate's `done_when` names what the preview
+   > of the trunk `<trunk>` shows at the review, with the data the preview holds; a check that
+   > needs a day, a record or an event the preview does not hold is reworded to one it holds,
+   > or it becomes a task after the release. A gate's `title` holds at most 60 characters and
+   > names the task only; its date, time window or condition is the first step of its
+   > `kickoff`, `When: ...`, and the task's own steps follow it, separated by `;`. Give
+   > `concurrency` only when the user named a number. Output JSON in the triage.json shape
+   > below.
 
    `triage.json` shape (what `init` and `todo add` consume):
 
@@ -313,11 +323,15 @@ context's line cap.
                 "open_questions": ["Paginate by cursor or by page? Recommended: cursor, matches the export job."],
                 "todo_match": "Public API for the orders table"}],
     "gates":  [{"id": "keys", "title": "Second API key", "lane": "manual", "owner": "user", "kind": "slice", "blocks": ["api"], "done_when": "API_KEY_2 in .env", "ready_when": ""},
-               {"id": "dns", "title": "Point the API host at the server", "lane": "manual", "owner": "user", "kind": "release", "blocks": [], "done_when": "api.example.com answers 200", "ready_when": "merged:api"}]}
+               {"id": "look", "title": "Try the API on the preview", "lane": "manual", "owner": "user", "kind": "release", "blocks": [], "done_when": "the preview's /orders lists its sample orders", "ready_when": "merged:api"},
+               {"id": "dns", "title": "Point the API host at the server", "lane": "manual", "owner": "user", "kind": "advisory", "blocks": [], "done_when": "api.example.com answers 200", "kickoff": "When: a weekday evening, outside office hours; Add the A record at the DNS host", "ready_when": "status:released"}]}
    ```
 
-   `ready_when` is `""`, `merged:<id>[,<id>...]` or `status:merged`; `init` and `slices add`
-   refuse any other value, an unknown slice, and a slice the gate blocks.
+   `ready_when` is `""`, `merged:<id>[,<id>...]`, `status:merged` or `status:released` (a task
+   after the release, an `advisory` gate only); `init` and `slices add` refuse any other value,
+   an unknown slice, a slice the gate blocks, and a gate `title` over 60 characters. `kickoff`
+   is optional: the task's steps in order, separated by `;`, a `When: ...` step first when the
+   task has a date, a window or a condition.
 
    When the user chose other tiers in §4, add `"models": {"top": "<tier>", "builder": "<tier>"}`
    to the file; `init` logs it in the same save. A yes to the machine's defaults leaves the key
@@ -333,10 +347,15 @@ context's line cap.
    in or out, lane, which repository, depends-on, plan-after, too big for one worktree
    (`lead: headless`), and which items are gates (things only a person can do). Each question
    names the slices by title, ends with `Recommended:` and the reason, and is in plain
-   language. Never ask about concurrency; it is derived. A question about how a slice behaves
+   language. The question that settles the gates says of each gate whose `ready_when` is
+   `status:released` that it is done after the release, and why; a no gives it another
+   `ready_when`. Never ask about concurrency; it is derived. A question about how a slice behaves
    waits for §6: say `That is a decision for <title>; we settle it in a moment.` Then ask once:
    `Gates that hold the release? Recommended: none`
    Recommend a release gate only when a slice's done-when names a visual or production check.
+   Its check names what the preview of the trunk `<trunk>` shows at the review, with the data
+   the preview holds; a check that needs a day, a record or an event the preview does not hold
+   is reworded to one it holds, or it becomes a task after the release.
    When `deploy_signals` is not empty, ask for the preview URL in its own message, with
    `Recommended: none, because the address can be set later with set header preview-url.`, and
    record the answer as `preview-url` in step 5. Stop when the draft has no open cut question.

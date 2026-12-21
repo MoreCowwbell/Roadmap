@@ -1,6 +1,6 @@
 ---
 name: tune
-description: A tuning round inside a merged roadmap, on the same board. Tests each request against what the merged slices built (by title); a match becomes a tune slice (id t<round>-<name>, size S or M, one wave past the last), new work goes to TODOS.md under the roadmap's follow-ups and waits for the close. Runs the decision part of superpowers brainstorming on the tweaks one question at a time, writes them with tune add (with any gate the user must do, each with the slice whose merge makes it doable), and hands off to /roadmap:run (go, or the clean-session Next block), which plans, builds, merges and lands back at the close. From the third round it asks first whether to close instead. Triggers on /roadmap:tune. User-invoked only.
+description: A tuning round inside a merged roadmap, on the same board. Tests each request against what the merged slices built (by title); a match becomes a tune slice (id t<round>-<name>, size S or M, one wave past the last), new work goes to TODOS.md under the roadmap's later section and waits for the close. Runs the decision part of superpowers brainstorming on the tweaks one question at a time, writes them with tune add (with any gate the user must do, each with the slice whose merge makes it doable), and hands off to /roadmap:run (go, or the clean-session Next block), which plans, builds, merges and lands back at the close. From the third round it asks first whether to close instead. Triggers on /roadmap:tune. User-invoked only.
 disable-model-invocation: true
 ---
 
@@ -72,7 +72,7 @@ slices are added and the status is `tuning`.
 
 At `merged`, when `<round>` is 3 or more, ask first and wait for the answer:
 `Round <round>. Close, or one more? Recommended: close — /roadmap:done releases what is merged; new ideas go to a new intake.`
-A "close": say `Type /roadmap:done: it is the whole close (it asks once before releasing, pulls the main checkout, closes, then offers the prod tag move).`
+A "close": say `Type /roadmap:done: it is the whole close (manual tasks due before the review come first; then it asks once, lists the release checks its go confirms, releases, pulls the main checkout, closes, then offers the prod tag move).`
 and stop.
 
 ## 2. The test
@@ -83,7 +83,7 @@ slices with status `merged`). Say the match in one line: `This tunes <title> (<i
 
 - A match is in. It joins the round in §3.
 - No match, or a change that needs size L: it is new work. Add one line under
-  `## Roadmap <slug> follow-ups` in `TODOS.md` (create the heading at the end of the file when
+  `## Roadmap <slug>: later` in `TODOS.md` (create the heading at the end of the file when
   it is absent): `- [ ] <the request in one sentence>`. It is not a roadmap line and gets no
   marker. Say: `New work: close first (/roadmap:done), then /roadmap:intake.` Create no slice
   for it.
@@ -115,14 +115,23 @@ Write `<scratchpad>/tune-<round>.json`:
              "open_questions": []}],
  "gates": [{"id": "t1-look", "title": "Check the card colours on the preview", "lane": "manual", "owner": "user",
             "kind": "release", "blocks": [], "done_when": "every status colour matches the legend",
-            "ready_when": "merged:t1-card-colors"}]}
+            "kickoff": "Open the preview; Compare each card with the legend", "ready_when": "merged:t1-card-colors"}]}
 ```
 
 `gates` is optional: add one only for a step the user must do by hand for a tweak (a look, a
 key, a setting outside the repo). Each gate is built as in `/roadmap:intake` §5 step 1 and
 may name this round's new slices: `kind` `slice` when `blocks` names a slice, `ready_when` the
 slice whose merge makes the step possible (`merged:<id>`, never a slice the gate blocks),
-empty when the user can do it at once; a `release` gate's empty value means the merge.
+empty when the user can do it at once; a `release` gate's empty value means the merge. A task
+that needs the release to be live (a deploy, a backfill, a data repair) and that neither a slice
+nor the review needs is `advisory` with `ready_when` `status:released`: say to the user that it is
+done after the release. A `release` gate never takes that value, and its `done_when` names what
+the preview of the trunk `<trunk>` shows at the review, with the data the preview holds; a check
+that needs a day, a record or an event the preview does not hold is reworded to one it holds, or
+it becomes a task after the release. A `title` holds at most 60 characters and names the task
+only; its date, time window or condition is the first step of `kickoff`, `When: ...`, before the
+task's own steps, separated by `;`. `kickoff` is optional: the task's steps in order, separated by
+`;`, a `When: ...` step first when the task has a date, a window or a condition.
 
 Then:
 
@@ -139,7 +148,7 @@ When the standing go was given before this point, write it now that the status i
 (`cd "<home>" && python3 "${CLAUDE_PLUGIN_ROOT}/scripts/roadmap_state.py" --data "${CLAUDE_PLUGIN_DATA}" go on`),
 then log each answer taken so far, one `go took --from <file>` each.
 
-The tail stopped the board; start it again so the new cards show at once:
+Start the board so the new cards show at once:
 `cd "<home>" && python3 "${CLAUDE_PLUGIN_ROOT}/scripts/roadmap_state.py" --data "${CLAUDE_PLUGIN_DATA}" board start`
 (it reuses a board that still answers). Print `Board: <url>`.
 

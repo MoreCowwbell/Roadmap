@@ -48,7 +48,8 @@ per session): kickoffs and reports go there, and the orchestrator never reads a 
         changed files: run `STATE agent start plan-<id> --role planner --subject <id>`, then
         `STATE kickoff recheck <id> --prompt-to <runfiles>/recheck-<id>.md` (headless: `--out`
         in place of `--prompt-to`, launched as the planner is), and launch the re-check agent as
-        step 3 launches a planner, with the same model and agent type. When it reports, run
+        step 3 launches a planner, with the same model and agent type. When it reports (its reply
+        file as step 5.1 says, a reply that holds the block included), run
         `STATE agent end plan-<id> --outcome done|blocked --from <reply file>` and nothing else:
         never `STATE report --kind planner`, which would write `codex <id>: off` over the slice's
         real review result. Then run `STATE plan-check <id>`. `done` and `ok: true`: commit and
@@ -145,6 +146,9 @@ per session): kickoffs and reports go there, and the orchestrator never reads a 
       its own Log line, then make the bookkeeping commit. The slice stays unplanned, and the
       user may sit in on it.
    5. Launch the next waiting planner from step 3, if any.
+
+   A repeated report, and every count of slices in chat: `run-loop.md` in this folder, part "A lead's report",
+   paragraphs "A repeated report" and "Slice counts in chat".
 6. **Manifest.** Wait until every work slice of the wave is picked up, parked, or blocked. Then
    run `STATE manifest` and print, from its payload and `STATE status`:
    - the slices with size, `contract` (the payload's `contract` map) and codex (the `codex`

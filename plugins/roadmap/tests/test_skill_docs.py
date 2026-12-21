@@ -172,7 +172,7 @@ def test_template_placeholders_are_known(name: str) -> None:
             "repo_block", "repo_line", "repo_path", "repo_trunk", "state",
             "implementer_model", "reviewer_model", "evaluator_model", "plan_check_model",
             "implementer_agent", "implementer_tools_clause", "tools_line", "owning_home", "look_at", "report_path", "early_reads",
-            "recheck_files", "recheck_commits",
+            "recheck_files", "recheck_commits", "answers_path",
         }
         assert allowed == set(rs.KICKOFF_KEYS), "kickoff_vars and this list drifted apart"
         assert identifiers <= allowed, identifiers - allowed
@@ -468,7 +468,7 @@ def test_run_text() -> None:
         'Agent({name: "integrator-w<N>"', "integrate record --pr",
         "Merged into <trunk> via the integration PR #<n>", "dirty_paths", "| `wiki` |",
         "kickoff librarian", 'Agent({name: "librarian-w<N>"', "report <reply> --kind librarian",
-        "memory show", "worktrees remove", "set header wave=", "references/tail.md", "board stop",
+        "memory show", "worktrees remove", "set header wave=", "references/tail.md",
         "quiescence", "`set slice <id> blocked=`", "Instructions:", "tuning", "rules install",
         "finish `/roadmap:intake` first",
         "preflight --fix auto", "preflight --fix ask", "Fixed: <row> — <note>", "Reply yes to run it.",
@@ -493,25 +493,35 @@ def test_tail_reference() -> None:
     tail = reference("tail.md")
     for phrase in (
         "todo tick", "rules retire", "status=merged", 'log "merged"', "memory show",
-        "newnote --author roadmap-<slug>", "/roadgit:release", 'STATE log "captured',
+        "newnote --author roadmap-<slug>", 'STATE log "captured',
         "gates ready", "kickoff next", "Raw notes skipped: <note> (<reason>)",
     ):
         assert phrase in tail, phrase
     assert "status=done" not in tail, "merged replaced done"
-    lines = [line.strip() for line in tail.splitlines()]
-    for verbatim in (
-        "Roadmap <slug> is on <trunk>: <n> slices merged, integration PR #<pr>, wiki compiled (<k> notes),"
-        " <w> worktrees removed, TODOS ticked.",
-        "Release gate: <gate id> — <done-when>",
-        "When it matches: /roadmap:status tick <gate id>, then /roadmap:done",
-        "Look at the trunk <trunk> first (<preview-url>), then choose one of the two ways under Next.",
-        "Instructions: docs/roadmap/<slug>.you.md",
-        "/roadmap:done is the whole close: the release, the main checkout's pull, the prod tag question, the close."
-        " /roadgit:release and /roadgit:prod are not needed for a roadmap.",
-    ):
-        assert verbatim in lines, verbatim
     assert "/clear" not in tail
 
+
+def test_tail_writes_the_follow_up_and_later_sections() -> None:
+    """Task 2.2: tail step 2 writes the left-over items with the Write tool, one `<source>: <text>` line each, then
+    runs `todo sync` after `todo tick`; step 7's commit names `todo sync` as a writer of TODOS.md, and run-wave
+    §14, which restates the step, names it too."""
+    tail = " ".join(reference("tail.md").split())
+    step = tail[tail.index("2. **TODOS.**"):tail.index("3. **Changelog.**")]
+    for phrase in (
+        "write what leads reported as left over (each lead report's `concerns` other than `none`, and what the run"
+        " left undone) with the Write tool to `<scratchpad>/later.txt`",
+        "one item per line: `<slice id>: <text>`, or `run: <text>` for the run's own.",
+        'Run `STATE todo sync --later-from "<scratchpad>/later.txt"` (with nothing left over, `STATE todo sync`).',
+        "`## Roadmap <slug>: follow-up`, the tasks done after the release, and `## Roadmap <slug>: later`",
+        "The file holds only what this tail's run or round left over, in the same order on a re-entry, never the"
+        " items of an earlier tail again: they would get new ids and stand twice.",
+        "A tune round's tail runs it again and adds its own items after the earlier ones.",
+    ):
+        assert phrase in step, phrase
+    assert step.index("todo tick <id>") < step.index("todo sync --later-from")
+    assert "`TODOS.md` (intake's `todo add` wrote it, step 2's `todo sync` writes to it)" in tail
+    wave = " ".join(section(run_file("run-wave.md"), "## 14. Tail").split())
+    assert "`todo tick` per merged slice and `todo sync`" in wave
 
 def test_no_document_adds_a_fixed_changelog_name() -> None:
     """A repo may keep CHANGELOG.md, AGENT_CHANGELOG.md or neither: no `git add` names one, the
@@ -529,43 +539,105 @@ def test_no_document_adds_a_fixed_changelog_name() -> None:
 
 def test_status_text() -> None:
     status = skill_text("status")
-    for phrase in ("wiki_notes", "board_url", "kind", "/roadmap:status tick", "locate", "Instructions:",
-                   "Look at the trunk <trunk> first (<preview-url>), then choose one of the two ways under Next."):
+    for phrase in ("wiki_notes", "board_url", "kind", "locate", "Instructions:"):
         assert phrase in status, phrase
-    for phrase in ("waiting_later", "kickoff next", "/roadmap:done is the whole close", "waiting for <waits_for>"):
+    for phrase in ("waiting_later", "kickoff next", "waiting for <waits_for>"):
         assert phrase in status, phrase
     for phrase in ("/clear", "compile before planning", "Nothing to kick off"):
         assert phrase not in status, f"status prints the kickoff next text, never its own: {phrase}"
 
 
-def test_tail_and_status_describe_the_merged_hand_off_as_two_choices() -> None:
-    """At merged, `kickoff next` prints tune or done as two separate choices; the files that
-    describe it say so, and no longer speak of lines that each carry the checkout they are typed from."""
-    tail = " ".join(reference("tail.md").split())
-    status = " ".join(skill_text("status").split())
-    assert "at `merged` it offers two separate choices, `/roadmap:tune` or `/roadmap:done`" in tail
-    assert "(at `merged`, the two choices, `/roadmap:tune` or `/roadmap:done`, each with its folder)" in status
-    assert "each with the checkout it is typed from" not in tail
+# task 3.2: `kickoff next` is the one writer of the closing messages; every surface that prints one prints it word
+# for word, with no label above it, and none restates the choice or the old release block
+CLOSING_SURFACES = ("references/tail.md", "references/run-start.md", "references/run-wave.md", "skills/status/SKILL.md",
+                    "skills/done/SKILL.md")
+CLOSING_GONE = ("Yours first", "two choices", "Release gate:", "When it matches", "choose one of the two ways",
+                "two separate choices", "close lines", "close_choices")
 
 
-def test_status_close_lines_leave_the_choice_to_the_next_block() -> None:
-    """Status at merged once printed Satisfied / Not satisfied (with `/roadmap:tune` "from any
-    checkout") and then the Next block's either/or: the choice twice, with two folders. Like the
-    tail's release stop, its close lines now keep only what the Next block does not carry."""
+def test_every_surface_prints_the_closing_message_word_for_word() -> None:
+    """Each surface that prints the closing message says "word for word"; no skill, reference or string of the state
+    script holds a line of the old release block, the "Yours first" lines or "two choices". The board keeps its own
+    words until the next PR."""
+    for name in CLOSING_SURFACES:
+        flat = flat_text((ROOT / name).read_text(encoding="utf-8"))
+        assert "kickoff next" in flat and "word for word" in flat, name
+    for path in [*reference_files(), *skill_files(), ROOT / "scripts" / "roadmap_state.py"]:
+        text = path.read_text(encoding="utf-8")
+        for gone in CLOSING_GONE:
+            assert gone not in text, f"{path.name}: {gone}"
+    start = flat_text(section(run_file("run-start.md"), "## 1. Where are we"))
+    assert "- `merged`: print the `text` of `STATE kickoff next` word for word, with no label above it, and stop." in start
+    wave = flat_text(section(run_file("run-wave.md"), "## 14. Tail"))
+    assert ("4. Print the release stop of `references/tail.md` step 9: the lines about raw notes, then the `text` of"
+            " `STATE kickoff next` word for word, and end the turn.") in wave
+    done = flat_text(section(skill_text("done"), "## 2. The orphaned tail"))
+    assert ("4. Print the release stop of `references/tail.md` step 9: the lines about raw notes, then the `text` of"
+            " `roadmap_state.py kickoff next` word for word, and end the turn.") in done
+
+
+def test_tail_release_stop_prints_the_closing_message() -> None:
+    """Tail step 9 keeps its number and title: the raw-note lines when there are any, then the message of
+    `kickoff next`, word for word and last; which message it is, where the smoke items come from, nothing added."""
+    tail = reference("tail.md")
+    stop = flat_text(tail[tail.index("9. **Release stop.**"):])
+    for sentence in (
+        "First, only when there is one, the lines about raw notes: every parked slice whose `wiki_notes` is above 0 as"
+        " `<id>: N raw notes on its branch, unmerged`, and each entry of the last librarian report's `skipped` list"
+        " (run §12) as `Raw notes skipped: <note> (<reason>)`.",
+        "Then run `STATE kickoff next` and print its `text` word for word, with no label above it, as the last thing"
+        " of the turn.",
+        "It is message 1 while a task due before the review is open (its `message` is 1), else message 2.",
+        "The manual smoke items are in it through `close facts` (step 1).",
+        "Nothing is added to it by hand.",
+    ):
+        assert sentence in stop, sentence
+    for gone in ("Satisfied:", "Not satisfied:", "Type /roadmap:done", "Release <name>:", "```", "Instructions:"):
+        assert gone not in stop, gone
+    numbers = [line.split(".", 1)[0] for line in tail.splitlines() if re.match(r"\d\. \*\*", line)]
+    assert numbers == [str(n) for n in range(1, 10)], "steps 1 to 9 stay"
+    step6 = flat_text(tail[tail.index("6. **Status.**"):tail.index("7. **Commit.**")])
+    assert "`STATE gates ready`" in step6 and "Do not print its `lines` here" in step6
+
+
+def test_tail_writes_the_close_facts_on_green() -> None:
+    """Tail step 1 ends, on green only, with `close facts`: the file's three keys and the limits
+    `parse_close_facts` holds them to."""
+    tail = reference("tail.md")
+    step = flat_text(tail[tail.index("1. **Checks.**"):tail.index("2. **TODOS.**")])
+    for sentence in (
+        "Green, as the last act of this step: write the closing facts with the Write tool to"
+        " `<scratchpad>/close-facts.txt`, then run `STATE close facts --from \"<scratchpad>/close-facts.txt\"`.",
+        "`tests: <text>`: one line, each check's name and its counts, separated by `; `",
+        "`review: <text>`: 5 lines at most, the `- manual smoke:` items first, then what lead reports name as worth"
+        " a look.",
+        "`reason: <text>`: only when the state file or a lead report names a date or an event the work is needed"
+        " for, written without \"because\". Never invent one: no such fact, no line.",
+        "Any other line, a second `tests` or `reason` line, or a sixth `review` line refuses the whole file.",
+        "Nothing to write: skip the call. A tune round's tail writes the facts again; the last set replaces the"
+        " earlier ones.",
+    ):
+        assert sentence in step, sentence
+    assert step.index("- Red:") < step.index("Green, as the last act")
+    assert rs.CLOSE_REVIEW_MAX == 5 and rs.CLOSE_FACTS_KEYS == ("tests", "review", "reason")
+
+
+def test_status_prints_the_closing_message_and_no_close_lines() -> None:
+    """Status at merged and released prints the message word for word with no label; at any other status under
+    `Next:`. Its `release` line leaves the check to `/roadmap:done`'s question; the tick stays valid for every kind."""
     status = skill_text("status")
-    close = status[status.index("9. At status `merged`"):status.index("10. `Next:`")]
-    block = [line.strip() for line in fenced_lines(close) if line.strip()]
-    assert block == [
-        "Look at the trunk <trunk> first (<preview-url>), then choose one of the two ways under Next.",
-        "/roadmap:done is the whole close: the release, the main checkout's pull, the prod tag question, the close."
-        " /roadgit:release and /roadgit:prod are not needed for a roadmap.",
-        "Instructions: docs/roadmap/<slug>.you.md",
-    ], block
-    for gone in ("Satisfied:", "Not satisfied:", "from any checkout of", "/roadmap:tune", "<main checkout path>"):
-        assert gone not in close, gone
-    flat = " ".join(close.split())
-    assert "the `Next:` block of step 10 is the one statement of the choice, tune or done" in flat
-    assert "Tune round <tune_round> in progress." in flat, "the tuning line stays"
+    step10 = flat_text(status[status.index("10. The `text`"):status.index("## Never")])
+    assert ("At `merged` and `released` it is the closing message: print it word for word, with no label above it."
+            in step10)
+    assert "At any other status print `Next:` and, under it, the `text` word for word" in step10
+    assert "the line that counts the tasks under \"Do now\" and the task file's prompt to paste" in step10
+    step9 = flat_text(status[status.index("9. At `tuning`"):status.index("10. The `text`")])
+    assert step9 == "9. At `tuning`: `Tune round <tune_round> in progress.`", step9
+    release = flat_text(status[status.index("   - `release`:"):status.index("6. Flagged leads")])
+    assert release.endswith("`/roadmap:done` asks about it.") and "/roadmap:status tick" not in release, release
+    assert "`tick <gate>...`: `roadmap_state.py tick <gate>...`" in flat_text(section(status, "## 1. Tick or later first, when asked"))
+    assert "ends with the closing message at merged and released, else the clean-session Next block." in (
+        frontmatter(status)["description"])
 
 
 def test_done_removes_an_emptied_repo_folder_only() -> None:
@@ -584,7 +656,7 @@ def test_done_text() -> None:
         "The Log has no `captured` line",
         "locate", "release-state", "--match-head-commit", "may deploy your live site", "home-created", "you delete",
         "status=released", "Close roadmap <slug>", "close_incomplete", "marker clear", "worktree remove",
-        "back to its starting state", "the release steps run here by `/roadgit:release`'s rules",
+        "close_holds", "the release steps run here by `/roadgit:release`'s rules",
     ):
         assert phrase in done, phrase
     for phrase in ("Type /roadwiki:compile", "Type /roadgit:integrate", "/clear", "Remove these", "status=done"):
@@ -619,17 +691,193 @@ def test_done_text() -> None:
     assert steps and "marker clear" in steps[-1][1], "marker clear is the last numbered close step"
     assert [int(n) for n, _ in steps] == list(range(1, len(steps) + 1))
     lines = [line.strip() for line in done.splitlines()]
-    assert ("Roadmap <slug> closed: released <date>, <n> slices, <r> tune rounds, <w> worktrees removed."
-            " The repo is back to its starting state.") in lines
+    assert "Removed: <w> worktrees and home (<home>)." in lines, "the close names what it removed and what it kept"
+
+
+# ---------------------------------------------------------------- /roadmap:done: the hold, the checks, the end (task 3.3)
+
+DONE_HOLD = (
+    "**The hold.** The status payload's `close_holds` names the user's open tasks due before the review; a trunk that"
+    " is main is held too. Empty: go on to `TODOS.md` below. It is not empty: run `cd \"<home>\" && " + FULL_STATE
+    + " kickoff next`."
+)
+DONE_HOLD_ONE = "- Its `message` is 1: print its `text` (message 1) word for word, with no label above it."
+DONE_HOLD_ADVISORY = (
+    "Then, in both cases, when at least one of the tasks that hold is `advisory` (its `kind` in the payload's"
+    " `gates`), print one line that names the `advisory` ones only:"
+)
+DONE_HOLD_LATER_LINE = "To do a task after the release instead, reply `later <id>`: <id> (<title>), <id> (<title>)."
+DONE_HOLD_REPLY = (
+    "End the turn. Nothing is released or closed. A reply `later <id> [<id>...]` in the user's own message: run `roadmap_state.py"
+    " gates later <id>` for each id, in the order given."
+)
+DONE_HOLD_SLICE_REFUSAL = ("gates later <id>: the gate is kind slice; only an advisory gate moves after the release:"
+                           " a slice gate holds slices the run builds before it")
+DONE_HOLD_AGAIN = (
+    "Show any refusal's `error` and go on with the next id. When at least one `moved` is true, make the bookkeeping commit. Then run `status` again and go on from this"
+    " paragraph. Any other reply: nothing more."
+)
+DONE_HOLD_OTHER = (
+    "- Any other `message` (it reads the merges without gh, so it can see fewer ready tasks than `status`): print this"
+    " line, with one `<id> (<title>)` per task of `close_holds`:"
+)
+DONE_HOLD_OPEN_LINE = ("Not releasing: these tasks come before the review: <id> (<title>), <id> (<title>). When one is"
+                       " done, type /roadmap:status tick <id>.")
+DONE_HOLD_PARKED = ("An open task whose slices are all parked holds nothing, and a `release` check never holds: step 5"
+                    " lists it.")
+DONE_TODO_SYNC = (
+    "**`TODOS.md` before the question.** `roadmap_state.py todo sync`, never with `--later-from`: the left-over items"
+    " are the tail's. It writes the follow-up section from the after-release tasks as they stand now; on a resume it"
+    " writes nothing (`written: false`). Then, when `git status --porcelain docs/roadmap TODOS.md` prints a line, make"
+    " one commit that carries both, on the trunk `<trunk>` from home (`<home>`), per `references/git-rules.md`, with"
+    " `TODOS.md` left out of `git add` when no printed line names it (git refuses a path that does not exist):"
+)
+DONE_TODO_COMMIT = ('`cd "<home>" && git add -- docs/roadmap TODOS.md && git commit -m "Update roadmap <slug>" && '
+                    + FULL_STATE + " trunk push`.")
+DONE_TODO_WHY = ("It comes before step 2's probe, so the sha the question records already holds it: after the approved"
+                 " commit the close commits nothing outside `docs/roadmap/`.")
+DONE_GO_ALSO = ("A `release` check is open (status payload `gates`: `open` true, kind `release`): after the question's"
+                " lines, print `Go also confirms:` and one line per open check under it, indented two spaces, `<title>`"
+                " alone when its done-when is empty:")
+DONE_CLOSE_QUESTION = "Close roadmap <slug>? <main> already holds the work. Go also confirms:"
+DONE_NO_REPOSITORY = ("No repository left (every trunk is main, or every release was made already) and a `release`"
+                      " check open: print this question, the same lines under it, and end the turn:")
+DONE_LEFTOVER = ("uncommitted (a dying tail, or the release checks §3 step 6 ticked and the Log lines of other"
+                 " repositories it merged before a stop).")
+DONE_OPENING = (
+    "This command releases what the roadmap merged and closes the roadmap: the work and the closed state file on main,"
+    " the main checkout pulled, the board frozen on the final view until its tab closes, no marker, and the tasks"
+    " left for after the release in `TODOS.md`."
+    " It names what it leaves: a worktree it could not remove, a main checkout it did not pull. Last, it offers to"
+    " move the `prod` tag."
+)
+DONE_DESCRIPTION = (
+    "An open task due before the review holds it, so it prints the first closing message and stops (later <id> moves"
+    " an advisory task after the release). Before the question it syncs TODOS.md and commits it with docs/roadmap;"
+    " the question lists each open release check, and its go ticks them.",
+    "prints the closing message with the tasks left for after the release, names what it kept (worktrees, a main"
+    " checkout not pulled), and last asks",
+)
+DONE_END_RULES = (
+    "- `Removed:` `<w>` counts the Log's `removed worktree` lines (`1 worktree` for one); `and home (<home>)` only when"
+    " step 8 removed it. Drop what is zero or absent; nothing removed: no line.",
+    "- `Kept:` one line per `kept worktree <path>: <reason>` Log line, each path once; the user decides about those.",
+    "- `Not pulled:` one line per main checkout step 7 left as it was, `<why>` the reason step 7 said (`on <branch>,"
+    " not <main>`, `uncommitted changes`, or git's first error line).",
+    "- The line about `git pull`: after the last `Not pulled:` line, when message 3 has its `**Follow-up tasks**` part"
+    " and the folder its `Open a clean Claude session in` line names is such a checkout.",
+)
+DONE_TICK = ("Then tick the release checks the question listed, in one call: `roadmap_state.py tick <id> [<id>...]`."
+             " The go confirms them; the closing commit (§4 step 5) carries the ticks.")
+DONE_CLOSE_ANSWER = ("The `Close roadmap <slug>?` question: go / yes / y / ok in the user's own message ticks the checks"
+                     " it listed, in the same one call, and goes to §4. Any other reply: say `Not closing.` and stop.")
+DONE_MOVED_LOG = ("`roadmap_state.py log \"released\"`, then, for each open after-release task (status payload `gates`:"
+                  " `open` true, kind `advisory`, `ready-when` `status:released`), `roadmap_state.py log \"task <id>"
+                  " moved to TODOS.md\"`.")
+DONE_END = ("The roadmap is now closed. Print the kept `text` of `kickoff next` (step 3), message 3, word for word, with"
+            " no label above it. None kept (home was already gone when this close resumed): say `Roadmap <slug> is"
+            " closed.` in its place.")
+DONE_END_LINES = ("Removed: <w> worktrees and home (<home>).", "Kept: <path> (<reason>).",
+                  "Not pulled: <main checkout> (<why>).", "Its `TODOS.md` holds the follow-up tasks after `git pull`.")
+DONE_NEVER_ADDED = ("Tick a `release` check before the go that confirms it. Run `todo sync --later-from` here: the"
+                    " left-over items are the tail's.")
+DONE_REENTRY_HOLD = "finishes what the tail left, reads the hold on open tasks anew each time, releases what is not released"
+
+
+def test_done_holds_on_open_tasks_then_syncs_todos_then_asks() -> None:
+    """§3 in its order: the two tail leftovers, (a) the hold, (b) `todo sync` and its commit, (c) steps 1 to 4,
+    (d) the question with the release checks, (e) on go the ticks, then the merges."""
+    done = skill_text("done")
+    release = section(done, "## 3. Release, per repository")
+    flat = flat_text(release)
+    for sentence in (DONE_HOLD, DONE_HOLD_ONE, DONE_HOLD_ADVISORY, DONE_HOLD_REPLY, DONE_HOLD_AGAIN, DONE_HOLD_OTHER, DONE_HOLD_PARKED,
+                     DONE_TODO_SYNC, DONE_TODO_COMMIT, DONE_TODO_WHY,
+                     DONE_GO_ALSO, DONE_NO_REPOSITORY, DONE_TICK, DONE_CLOSE_ANSWER, DONE_LEFTOVER,
+                     f"`{DONE_HOLD_SLICE_REFUSAL}`."):
+        assert sentence in flat, sentence
+    lines = [line.strip() for line in release.splitlines()]
+    for line in (DONE_HOLD_LATER_LINE, DONE_HOLD_OPEN_LINE, DONE_CLOSE_QUESTION, "Go also confirms:",
+                 "<title> — <done-when>"):
+        assert line in lines, line
+    hold = [flat.index(part) for part in (
+        DONE_HOLD, DONE_HOLD_ONE, DONE_HOLD_OTHER, DONE_HOLD_OPEN_LINE, DONE_HOLD_ADVISORY, DONE_HOLD_LATER_LINE,
+        DONE_HOLD_REPLY, DONE_HOLD_AGAIN, DONE_HOLD_PARKED, "**`TODOS.md` before the question.**")]
+    assert hold == sorted(hold), "both messages first, then the `later` line and the turn's end, once, for both"
+    assert flat.count("End the turn. Nothing is released or closed.") == 1 and "nothing holds" not in flat
+    held = flat[flat.index(DONE_HOLD):flat.index("**`TODOS.md` before the question.**")]
+    assert held.count("kickoff next") == 1 and "/roadmap:next" not in held, "one `kickoff next`, no way round"
+    assert "Triggers on /roadmap:status [tick <gate>... | later <gate>]." in skill_text("status"), "the command it names"
+    order = [flat.index(marker) for marker in (
+        "The Log has no `captured` line", "**The hold.**", "**`TODOS.md` before the question.**",
+        "1. **Already released?**", "4. **The PR.**", "5. **Ask, once for all.**", "Go also confirms:",
+        "6. **On go / yes / y / release / ok**", "Then tick the release checks", "Then each other repository",
+    )]
+    assert order == sorted(order), order
+    assert "step 5 asks only when a `release` check is open; otherwise go to §4: it closes without a question." in flat
+
+
+def test_done_resume_of_the_release_merge_keeps_message_three() -> None:
+    """A resume through `release_pending` goes to §4 step 6, past step 3: it runs step 3 first, where only the board
+    and `kickoff next` act (each checks for itself), so the close still ends with message 3 while home exists."""
+    done = skill_text("done")
+    where = flat_text(section(done, "## 1. Where are we"))
+    assert ("After the home check below, run §4 step 3 (the status is `released`, so only its board and `kickoff next`"
+            " parts act, each with its own check), then go to §4 step 6 with them, then the steps after it.") in where
+    assert "go straight to §4 step 6" not in where
+    step3 = flat_text(section(done, "## 4. Close"))
+    step3 = step3[step3.index("3. **Status.**"):step3.index("4. **Instruction file,**")]
+    assert "Already `released`: skip. Then the board, with its own check, so a resume runs it too:" in step3
+    assert step3.index("Then the board") < step3.index("kickoff next` once and keep its `text`")
+
+
+def test_done_hold_quotes_what_gates_later_prints_for_a_slice_task(tmp_path: Path) -> None:
+    triage = {"concurrency": 1, "slices": [
+        {"id": "api", "title": "Public API", "lane": "repo", "depends_on": [], "plan_after": "", "size": "M",
+         "lead": "agent"}],
+        "gates": [{"id": "keys", "title": "Second API key", "owner": "user", "blocks": ["api"], "kind": "slice",
+                   "done_when": "key in .env"}]}
+    state = rs.init_state("demo", tmp_path, triage)
+    with pytest.raises(rs.RoadmapError) as raised:
+        rs.gate_later(state, "keys")
+    assert str(raised.value) == DONE_HOLD_SLICE_REFUSAL.replace("<id>", "keys")
+
+
+def test_done_ends_with_message_three_and_what_it_kept() -> None:
+    done = skill_text("done")
+    close = section(done, "## 4. Close")
+    flat = flat_text(close)
+    for sentence in (DONE_MOVED_LOG, DONE_END, *DONE_END_RULES):
+        assert sentence in flat, sentence
+    whole = flat_text(done)
+    assert DONE_OPENING in whole and "then the end of the close and §5." in flat_text(section(done, "## 1. Where are we"))
+    assert all(part in frontmatter(done)["description"] for part in DONE_DESCRIPTION)
+    lines = [line.strip() for line in close.splitlines()]
+    assert [line for line in lines if line in DONE_END_LINES] == list(DONE_END_LINES)
+    assert flat.index(DONE_END) < flat.index("Removed: <w>") < flat.index("Then §5."), "message 3 first, §5 last"
+    assert "Nothing left: end the turn after the last line of the close." in flat_text(section(done, "## 5. Prod tag, last"))
+    assert DONE_NEVER_ADDED in flat_text(never_section(done))
+    assert DONE_REENTRY_HOLD in flat_text(section(done, "## Re-entry"))
+    gone = ("back to its starting state", "back where it started", "Release gate:", "no Next block",
+            "When it matches: /roadmap:status tick")
+    for phrase in gone:
+        assert phrase not in done, phrase
+    git_rules = flat_text(reference("git-rules.md"))
+    assert ("`/roadmap:done` makes one more `Update roadmap <slug>` commit before its release question, when"
+            " `docs/roadmap/` or `TODOS.md` holds a change after `STATE todo sync`; it carries both. It comes before"
+            " the question because after the approved commit the close commits nothing outside `docs/roadmap/`.") in git_rules
 
 
 def test_tune_text() -> None:
     tune = skill_text("tune")
     for phrase in (
-        "locate", "tune add --from", "Round", "Close, or one more", "follow-ups", "Tune round <n>:",
+        "locate", "tune add --from", "Round", "Close, or one more", "Tune round <n>:",
         "superpowers:brainstorming", "context answer", "/roadmap:intake",
     ):
         assert phrase in tune, phrase
+    # new work goes to the section `todo sync` calls later, never to the follow-up tasks after the release
+    test = flat_text(section(tune, "## 2. The test"))
+    assert f"`{rs.todo_heading('<slug>', 'later')}` in `TODOS.md` (create the heading at the end of the file" in test
+    assert "follow-ups" not in tune, "the follow-up section holds the tasks done after the release"
     lines = [line.strip() for line in tune.splitlines()]
     for verbatim in (
         "Tune round <n>: <k> slices added to the board. Next, from home (<home path>):",
@@ -1781,22 +2029,6 @@ def test_no_document_names_a_model_id() -> None:
     assert not hits, hits
 
 
-def test_tail_release_stop_leaves_the_choice_to_the_next_block() -> None:
-    """The release stop once printed Satisfied / Not satisfied and a `Type /roadmap:done in`
-    line, then the Next block said it again: the choice appeared twice. The stop now keeps what
-    only it carries (the summary, release gates, the look, the whole-close line, the
-    instruction file) and leaves the choice, with its folders, to the Next block."""
-    tail = reference("tail.md")
-    stop = tail[tail.index("9. **Release stop.**"):]
-    block = [line.strip() for line in fenced_lines(stop[:stop.index("Fill it in")]) if line.strip()]
-    assert block[-1] == "Instructions: docs/roadmap/<slug>.you.md", block[-1]
-    for gone in ("Satisfied:", "Not satisfied:", "Type /roadmap:done", "/roadmap:tune", "<main checkout path>"):
-        assert not any(gone in line for line in block), gone
-        assert gone not in stop[:stop.index("Under the block")], gone
-    flat = " ".join(stop.split())
-    assert "the `Next:` block printed after it is the one statement of the choice, tune or done" in flat
-
-
 def test_memory_run_gets_a_tool_timeout_above_its_own() -> None:
     assert rs.MEMORY_TIMEOUT_S == 300
     for path in MEMORY_FILES:
@@ -2495,7 +2727,7 @@ def test_run_skill_writes_a_spoken_go_and_ends_it_where_the_run_ends() -> None:
         " run, included) is written at once with `STATE go spoken`, so a compaction keeps it:"
         " `standing_go.spoken` in `status` is true while it holds for this session.",
         "It ends where the run's command ends, not where a turn ends: when `standing_go.spoken` is true, run"
-        " `STATE go spoken --end` beside §14 step 3's `board stop`, and before §1 or §2 ends the turn on"
+        " `STATE go spoken --end` at §14 step 3, and before §1 or §2 ends the turn on"
         " an approval line for the next `/roadmap:run`.",
         "At the quiescence it still holds: the run goes on in this session when the user answers.",
         "The stop of a second watcher writes nothing for it: the line is this process's alone and ends with this"
@@ -2551,6 +2783,106 @@ def test_run_skill_names_cut_in_description_and_argument_hint() -> None:
     assert "Triggers on /roadmap:run [tick <gate>... | cut <id> <reply>]." in fm["description"]
     assert "a merge conflict at a slice's cut goes to a cut agent" in fm["description"].lower()
     assert "`cut <id> yes`, `cut <id> done` or `cut <id> <instruction>`" in fm["description"]
+
+
+def test_status_later_moves_a_gate_after_the_release() -> None:
+    """`/roadmap:status later <gate>` has the shape of `tick`: named in the description and the argument hint,
+    one state command, the same bookkeeping commit, and the Never list allows its one write. The manifest's gate
+    kinds and the readiness values name `status:released`."""
+    text = skill_text("status")
+    fm = frontmatter(text)
+    assert fm["argument-hint"] == '"[tick <gate>... | later <gate>]"'
+    assert "Triggers on /roadmap:status [tick <gate>... | later <gate>]." in fm["description"]
+    assert "`later <gate>` moves an advisory gate after the release." in fm["description"]
+    assert "\n# /roadmap:status [tick <gate>... | later <gate>]\n" in text
+    first = flat_text(section(text, "## 1. Tick or later first, when asked"))
+    assert "`later <gate>`: `roadmap_state.py gates later <gate>` (one id; refuses outside home;" in first
+    assert "`moved: false` means it already waited for the release: say so, and commit nothing." in first
+    assert "Otherwise make the same bookkeeping commit as `tick`." in first
+    assert "Write anything but the gate tick, the move of `later`, and the Map section" in flat_text(section(text, "## Never"))
+    manifest = flat_text((ROOT / "references" / "manifest.md").read_text(encoding="utf-8"))
+    assert ("A `ready-when` of `status:released` marks an `advisory` gate as a task done after the release: it turns"
+            " ready only at `released`, and a `slice` or `release` gate refuses it.") in manifest
+    assert ("the run never waits on an `advisory` gate, and the close asks once: an open one due before the review"
+            " holds `/roadmap:done`, and \"later\" moves it after the release.") in manifest, "PR 3's sentence"
+    assert ("`release` gates are the review's checks: the closing message lists each open one, and the go of"
+            " `/roadmap:done`'s question confirms them.") in manifest
+    assert "never waited on" not in manifest and "refuses to release while one is open" not in manifest
+    assert "a gate after the release reads `blocks: none, after the release`" in manifest
+    loop = flat_text((ROOT / "references" / "run-loop.md").read_text(encoding="utf-8"))
+    assert "or after the release (`status:released`, an `advisory` gate only, never ready during the run)." in loop
+
+
+# task 2.3: where a gate is written, a task after the release is proposed, a title is short, a `release` check is
+# one the preview can show. The triage subagent reads only intake's quoted instruction, so its rules stand there.
+PROPOSE_AFTER_RELEASE = (
+    "A manual task that needs the release to be live (a deploy, a backfill, a data repair) and that neither a slice"
+    " nor the review needs is kind `advisory` with `ready_when` `status:released`; a task the user must do before"
+    " the review stays `advisory` with one of the values above."
+)
+RELEASE_GATE_NOT_AFTER = (
+    "A `release` gate never takes `status:released`: a check that needs the live release is such a task instead."
+)
+PREVIEW_HOLDS = (
+    "names what the preview of the trunk `<trunk>` shows at the review, with the data the preview holds; a check"
+    " that needs a day, a record or an event the preview does not hold is reworded to one it holds, or it becomes a"
+    " task after the release."
+)
+SHORT_GATE_TITLE = (
+    "A gate's `title` holds at most 60 characters and names the task only; its date, time window or condition is"
+    " the first step of its `kickoff`, `When: ...`, and the task's own steps follow it, separated by `;`."
+)
+SAY_AFTER_RELEASE = (
+    "The question that settles the gates says of each gate whose `ready_when` is `status:released` that it is done"
+    " after the release, and why; a no gives it another `ready_when`."
+)
+KICKOFF_HOLDS = (
+    "`kickoff` is optional: the task's steps in order, separated by `;`, a `When: ...` step first when the task has"
+    " a date, a window or a condition."
+)
+READY_WHEN_VALUES = (
+    "`ready_when` is `\"\"`, `merged:<id>[,<id>...]`, `status:merged` or `status:released` (a task after the"
+    " release, an `advisory` gate only); `init` and `slices add` refuse any other value, an unknown slice, a slice"
+    " the gate blocks, and a gate `title` over 60 characters. " + KICKOFF_HOLDS
+)
+TUNE_GATE_RULES = (
+    "A task that needs the release to be live (a deploy, a backfill, a data repair) and that neither a slice nor"
+    " the review needs is `advisory` with `ready_when` `status:released`: say to the user that it is done after the"
+    " release. A `release` gate never takes that value, and its `done_when` " + PREVIEW_HOLDS + " A `title` holds"
+    " at most 60 characters and names the task only; its date, time window or condition is the first step of"
+    " `kickoff`, `When: ...`, before the task's own steps, separated by `;`. " + KICKOFF_HOLDS
+)
+
+
+def test_intake_proposes_after_release_tasks_short_gate_titles_and_preview_checks() -> None:
+    """Intake's triage instruction carries the three rules, the user hears which gates come after the release,
+    the release-gate question asks for a check the preview can show, and the four `ready_when` values are listed.
+    The JSON example holds a task after the release and goes through `init` as it stands."""
+    project = section(skill_text("intake"), "## 5. Project-wide pass")
+    quoted = " ".join(line.strip()[1:].strip() for line in project.splitlines() if line.strip().startswith(">"))
+    for rule in (PROPOSE_AFTER_RELEASE, RELEASE_GATE_NOT_AFTER, "A `release` gate's `done_when` " + PREVIEW_HOLDS,
+                 SHORT_GATE_TITLE):
+        assert rule in quoted, rule
+    flat = flat_text(project)
+    assert READY_WHEN_VALUES in flat
+    cut = flat[flat.index("2. **The cut"):flat.index("3. **To-be map")]
+    assert SAY_AFTER_RELEASE in cut
+    assert ("Recommend a release gate only when a slice's done-when names a visual or production check. Its check "
+            + PREVIEW_HOLDS) in cut
+    example = json.loads(re.search(r"```json\n(.*?)```", project, re.S).group(1))
+    assert all(len(gate["title"]) <= rs.GATE_TITLE_MAX for gate in example["gates"])
+    state = rs.init_state("demo", ROOT, example)
+    after = [gate for gate in state.gates if gate["ready-when"] == "status:released"]
+    assert [(gate["kind"], gate["kickoff"].startswith("When: ")) for gate in after] == [("advisory", True)]
+
+
+def test_tune_gates_follow_the_intake_rules() -> None:
+    """Tune's gate additions carry the same three rules, worded for its own JSON."""
+    write = flat_text(section(skill_text("tune"), "## 4. Write"))
+    assert TUNE_GATE_RULES in write
+    raw = section(skill_text("tune"), "## 4. Write")
+    example = json.loads(re.search(r"```json\n(.*?)```", raw, re.S).group(1))
+    assert [gate["kickoff"] for gate in example["gates"]] == ["Open the preview; Compare each card with the legend"]
 
 
 def test_status_skill_lists_cut_rows() -> None:
@@ -3248,6 +3580,124 @@ def test_the_hand_off_folder_and_reports_by_path_are_defined() -> None:
     assert "`<reply>` is the report file its reply names, as run §9 says" in done
 
 
+
+# the seven kickoffs whose agent writes a report file, and the one rule each holds for a refused Write (task 1.3)
+REPORT_KICKOFFS = ("lead-kickoff.md", "plan-kickoff.md", "recheck-kickoff.md", "cut-kickoff.md",
+                   "integrator-kickoff.md", "librarian-kickoff.md", "merge-forward-kickoff.md")
+REPORT_REFUSED_RULE = (
+    "If the Write tool refuses your report file, from that refusal on never write it another way: no shell command,"
+    " no other tool, no other file name. Keep your failed-attempt lines, and reply once, in place of the two lines and"
+    " as the last thing you say: start the reply with the block below, then write a line `## Attempts` and those lines"
+    " under it, so a reply cut short loses attempt lines, never the block. The orchestrator saves that reply as your"
+    " report file. The block:"
+)
+
+
+@pytest.mark.parametrize("name", REPORT_KICKOFFS)
+def test_every_kickoff_holds_the_one_rule_for_a_refused_report_file(name: str) -> None:
+    flat = flat_text(reference(name))
+    assert flat.count(REPORT_REFUSED_RULE) == 1, name
+    assert "cannot be written" not in flat and "reply with the block itself instead" not in flat, name
+    # the rule comes after the failed-attempt line, which writes into the same file, and right before the block
+    assert flat.index("Write each failed attempt") < flat.index(REPORT_REFUSED_RULE), name
+    assert flat[flat.index(REPORT_REFUSED_RULE) + len(REPORT_REFUSED_RULE):].lstrip().startswith("## "), name
+    # the reply puts the block first and the attempts after it, so a notification cut at its end keeps the block;
+    # the report file written by the Write tool keeps its own order: attempt lines, then the block
+    assert REPORT_REFUSED_RULE.index("start the reply with the block") < REPORT_REFUSED_RULE.index("`## Attempts`")
+    assert "keep those lines and write the block below them" in flat, name
+    # nothing else says to write the report through a shell: no sentence that names the report file names a shell
+    rest = flat.replace(REPORT_REFUSED_RULE, " ")
+    sentences = re.split(r"(?<=[.;:])\s", rest)
+    shell = [s for s in sentences if ("$report_path" in s or "report file" in s) and re.search(r"\bshell\b", s)]
+    assert not shell, (name, shell)
+    assert not re.search(r"(?:>>?|\btee|\bOut-File|\bSet-Content)\s*\"?\$report_path", rest), name
+
+
+def test_the_orchestrator_saves_a_reply_that_holds_the_block() -> None:
+    # one rule on the orchestrator's side, run §9; every other pick-up points at it or says the same
+    assert ("A reply that holds the block itself (the agent could not write the file): save it with the"
+            " Write tool to `<runfiles>/report-<name>.md` and pass that.") in REPORTS_BY_PATH
+    for path in ("references/run-cut.md", "references/run-wave.md"):
+        flat = flat_text((ROOT / path).read_text(encoding="utf-8"))
+        assert "`<reply>` is the report file its reply names (§9)" in flat, path
+    assert "`STATE agent end mf-<id> --outcome done|blocked|no-report [--from <reply>]` (§9)" in flat_text(
+        run_file("run-loop.md"))
+    planning = flat_text(reference("planning.md"))
+    assert ("When it reports (its reply file as step 5.1 says, a reply that holds the block included), run"
+            " `STATE agent end plan-<id> --outcome done|blocked --from <reply file>`") in planning
+    assert ("(a reply that holds the block itself: save it with the Write tool to"
+            " `<runfiles>/report-librarian-w<N>.md`)") in flat_text(skill_text("done"))
+
+
+ANSWERS_LEAD = (
+    "Before you report `status: blocked`, here or in step 5, read `$answers_path` when that file exists: the"
+    " orchestrator writes the user's answers there, one dated line each. An answer there that settles what blocks"
+    " you is followed: note it in your checklist and go on. Otherwise report `blocked`. Never write that file."
+)
+ANSWERS_ORCHESTRATOR = (
+    "**An answer for a live agent.** Whenever the user's answer, approval or instruction is meant for a live agent,"
+    " first write it to `<runfiles>/answers-<name>.md` (`<name>` is the agent's name: `lead-<id>` for a lead), and"
+    " only then send it with `SendMessage`. Write that file with the Write tool, never through a shell line: read it"
+    " first when it is there, then write it whole with the answer added as a new last line,"
+    " `<YYYY-MM-DD HH:MM> <the answer>`, since the Write tool replaces the file. Never put a secret value in it. A"
+    " lead reads that file before it reports `blocked`, and a relaunched lead finds it there."
+)
+
+
+def test_a_lead_reads_its_answers_file_before_it_reports_blocked() -> None:
+    lead = reference("lead-kickoff.md")
+    stops = flat_text(lead[lead.index("\nStop list\n"):])
+    assert ANSWERS_LEAD in stops
+    flat = flat_text(lead)
+    assert ("except your report file `$report_path` (the last step) and the answers file `$answers_path`, which you"
+            " only read.") in flat
+    assert flat.index("Stop list") < flat.index("read `$answers_path`")
+    for name in REPORT_KICKOFFS:
+        if name != "lead-kickoff.md":
+            assert "$answers_path" not in reference(name), f"{name}: leads only"
+
+
+def test_the_orchestrator_writes_an_answer_before_it_sends_it() -> None:
+    replies = flat_text(section(run_file("run-loop.md"), "## Quiescence and replies (part of section 15)"))
+    assert ANSWERS_ORCHESTRATOR in replies
+    # reachable while the run is awake: the core's §9 Events list names the event and the place
+    events = section(skill_text("run"), "## 9. The PM loop")
+    events = events[events.index("**Events**, each read when it comes:"):events.index("Loop until the wave is merged")]
+    assert ('- the user\'s answer for a live agent: `run-loop.md`, "Quiescence and replies", "An answer for a live'
+            ' agent";') in events.splitlines()
+    rule = ANSWERS_ORCHESTRATOR
+    assert rule.index("first write it to `<runfiles>/answers-<name>.md`") < rule.index("only then send it with `SendMessage`")
+    assert "never through a shell line" in rule and "Never put a secret value in it" in rule
+
+
+REPEATED_REPORT = (
+    "**A repeated report.** This holds for every agent: a lead, a planner and every other. A notification from an"
+    " agent whose report of the same launch was already parsed, that carries nothing new (the same report again, or"
+    " a note that nothing changed), gets no action and no chat line. A report that differs from the parsed one (a concern added, a tree"
+    " made clean) is new: parse it as the first one was, unless the agent's `agent end` has run or it is a lead whose"
+    " slice is merged. Such a report gets no `agent end` and no `pr-check` (the first is refused, the second fails on a"
+    " merged PR): write `late report <name>: <what changed>` with the Write tool to `<scratchpad>/late-<name>.txt` and"
+    " run `STATE log --from \"<scratchpad>/late-<name>.txt\"`, and nothing else. The reply to a message the orchestrator sent that agent (the"
+    " dirty tree, a nudge) is never a repeat, even when it reads the same."
+)
+SLICE_COUNTS = (
+    "**Slice counts in chat.** Every number of slices written in chat (merged, building, planned, left) is read from"
+    " `STATE brief`, run at that moment: `merged=<merged slices>/<all slices>` on its first line, and one line per"
+    " slice that is not merged, with its status. Never take a count from memory or from the notifications."
+)
+
+
+def test_a_repeated_report_draws_no_chat_line_and_counts_come_from_brief() -> None:
+    report = flat_text(section(run_file("run-loop.md"), "## A lead's report (part of section 9)"))
+    assert REPEATED_REPORT in report and SLICE_COUNTS in report
+    assert flat_text(run_text()).count("**A repeated report.**") == 1, "stated once"
+    assert ("A repeated report, and every count of slices in chat: `run-loop.md` in this folder, part \"A lead's"
+            " report\", paragraphs \"A repeated report\" and \"Slice counts in chat\".") in flat_text(reference("planning.md"))
+    # `brief` prints the count the rule names
+    assert "`roadmap <slug> status=<status> wave=<N> trunk=<trunk> merged=<merged slices>/<all slices>`" in flat_text(
+        run_file("run-start.md"))
+
+
 def test_headless_launches_read_and_write_in_the_hand_off_folder() -> None:
     run = [line for line in run_text().splitlines() if "claude -p " in line]
     assert len(run) == 1 and ' < "<runfiles>/lead-<id>.md" > "<runfiles>/lead-<id>.out"' in run[0], run
@@ -3287,7 +3737,8 @@ def test_agent_definitions_read_the_file_a_one_line_prompt_names(name: str) -> N
 # ---------------------------------------------------------------- brief, the short resume (step 5, task 8)
 
 BRIEF_PLAIN = (
-    "`brief` prints plain text, not JSON: its first line is `roadmap <slug> status=<status> wave=<N> trunk=<trunk>`,"
+    "`brief` prints plain text, not JSON: its first line is"
+    " `roadmap <slug> status=<status> wave=<N> trunk=<trunk> merged=<merged slices>/<all slices>`,"
     " then, each only when it holds something, the go (`go:`), the models (`models:`), one line per slice that is"
     " not merged (status, flags,"
     " age, PR, launcher, title), the open agents (`agents:`), the paused slices (`paused:`), what waits for the user"
@@ -4683,7 +5134,7 @@ LOOP_RULES = (
              "references/run-loop.md",
              "It ends where the run's command ends, not where a turn ends"),
     LoopRule("s-spoken-go-end-beside-board-stop",
-             "when `standing_go.spoken` is true, run `STATE go spoken --end` beside §14 step 3's `board stop`",
+             "when `standing_go.spoken` is true, run `STATE go spoken --end` at §14 step 3",
              "references/run-loop.md",
              "when `standing_go.spoken` is true, run `roadmap_state.py go spoken --end` beside §14 step 3's `board stop`"),
     LoopRule("s-spoken-go-end-before-approval-line-turn-end",
@@ -4992,6 +5443,36 @@ LOOP_RULES_ADDED = (
              'An extended agent (§11.1) draws no line until its extension ends',
              "references/run-loop.md",
              'An extended agent (§11.1) draws no line until its extension ends'),
+    LoopRule("l-a-repeated-report-gets-no-action-and-no-chat-line",
+             "A notification from an agent whose report of the same launch was already parsed, that carries nothing"
+             " new (the same report again, or a note that nothing changed), gets no action and no chat line.",
+             "references/run-loop.md",
+             "A notification from an agent whose report of the same launch was already parsed, that carries nothing"
+             " new (the same report again, or a note that nothing changed), gets no action and no chat line."),
+    LoopRule("l-a-differing-report-from-an-ended-agent-or-a-merged-lead-gets-one-log-line",
+             "Such a report gets no `agent end` and no `pr-check` (the first is refused, the second fails on a merged PR)",
+             "references/run-loop.md",
+             "Such a report gets no `agent end` and no `pr-check` (the first is refused, the second fails on a merged PR)"),
+    LoopRule("l-a-reply-to-the-orchestrators-message-is-never-a-repeat",
+             "The reply to a message the orchestrator sent that agent (the dirty tree, a nudge) is never a repeat",
+             "references/run-loop.md",
+             "The reply to a message the orchestrator sent that agent (the dirty tree, a nudge) is never a repeat"),
+    LoopRule("l-slice-counts-in-chat-come-from-brief",
+             "Every number of slices written in chat (merged, building, planned, left) is read from `STATE brief`,"
+             " run at that moment",
+             "references/run-loop.md",
+             "Every number of slices written in chat (merged, building, planned, left) is read from `STATE brief`,"
+             " run at that moment"),
+    LoopRule("l-event-users-answer-for-a-live-agent-read-run-loop",
+             '- the user\'s answer for a live agent: `run-loop.md`, "Quiescence and replies", "An answer for a live agent";',
+             "skills/run/SKILL.md",
+             '- the user\'s answer for a live agent: `run-loop.md`, "Quiescence and replies", "An answer for a live agent";'),
+    LoopRule("s-an-answer-for-a-live-agent-is-written-before-it-is-sent",
+             "first write it to `<runfiles>/answers-<name>.md` (`<name>` is the agent's name: `lead-<id>` for a lead),"
+             " and only then send it with `SendMessage`.",
+             "references/run-loop.md",
+             "first write it to `<runfiles>/answers-<name>.md` (`<name>` is the agent's name: `lead-<id>` for a lead),"
+             " and only then send it with `SendMessage`."),
 )
 
 
@@ -5352,13 +5833,40 @@ def test_agent_definitions_follow_the_window_check() -> None:
         assert phrase in readme, f"the README does not say who shares the window: {phrase}"
 
 
-def test_tail_ends_a_spoken_go_beside_the_board_stop() -> None:
+def test_tail_ends_a_spoken_go_and_leaves_the_board_up() -> None:
     """The tail path (§14, references/tail.md) never reaches the core's quiescence part, where the spoken go's end
-    stands: §14 step 3 says it."""
+    stands: §14 step 3 says it. The board stays up until `/roadmap:done` freezes it: neither the run's tail nor
+    done's orphaned tail stops it."""
     tail = flat_text(section(run_file("run-wave.md"), "## 14. Tail"))
-    step3 = tail[tail.index("3. `STATE board stop`"):tail.index("4. Print the release stop")]
-    assert "When `standing_go.spoken` is true, also run `STATE go spoken --end`." in step3
-    assert "beside §14 step 3's `board stop`" in flat_text(loop_part("Quiescence and replies (part of section 15)"))
+    step3 = tail[tail.index("3. When `standing_go.spoken` is true"):tail.index("4. Print the release stop")]
+    assert ("3. When `standing_go.spoken` is true, run `STATE go spoken --end` and the bookkeeping commit."
+            " The board stays up: `/roadmap:done` freezes it at the close.") == step3.strip()
+    assert "at §14 step 3, and before §1 or §2 ends the turn" in flat_text(
+        loop_part("Quiescence and replies (part of section 15)"))
+    assert "board stop" not in tail and "outlives" not in tail
+    assert "board stop" not in flat_text(section(skill_text("done"), "## 2. The orphaned tail"))
+    assert "board stop" not in run_text(), "no run file stops the board"
+
+
+def test_done_freezes_the_board_after_the_status_and_before_anything_is_removed() -> None:
+    """§4 keeps its step numbers: step 1 says the board stays up, step 3 freezes it once the status is `released`
+    and its Log lines are written, before `kickoff next` keeps message 3 (whose dashboard line needs the frozen
+    board) and before step 4 deletes the instruction file, step 5 commits and step 8 removes home. A board that
+    does not freeze is stopped, so none is left that never stops by itself."""
+    close = flat_text(section(skill_text("done"), "## 4. Close"))
+    assert "1. **Board.** It stays up through the close; step 3 freezes it." in close
+    freeze = ("Then the board, with its own check, so a resume runs it too: `board_url` (in the `locate` payload and"
+              " the status payload) is set: `roadmap_state.py board freeze`.")
+    stop = ("It prints `\"frozen\": false`: run `roadmap_state.py board stop`, which stops a board that still answers"
+            " and clears both board header keys. Neither stops the close. `board_url` empty: skip.")
+    assert freeze in close and stop in close
+    order = [close.index(part) for part in (
+        "3. **Status.**", '`roadmap_state.py log "task <id> moved to TODOS.md"`', "Already `released`: skip.",
+        freeze, stop, "kickoff next` once and keep its `text`", "4. **Instruction file,**",
+        "`roadmap_state.py you delete`", "5. **Closing commit,**", "8. **Home.**")]
+    assert order == sorted(order), order
+    assert close.count("board freeze") == 1 and close.count("board stop") == 1
+    assert "board-pid" not in skill_text("done")
 
 
 def test_run_reference_pointers_name_the_part_that_left_the_core() -> None:

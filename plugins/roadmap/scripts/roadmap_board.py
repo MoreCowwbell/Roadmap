@@ -4,14 +4,22 @@
 Usage
 -----
 python3 "${CLAUDE_PLUGIN_ROOT}/scripts/roadmap_board.py" --state <md> [--state <md> ...] [--port N] [--no-gh]
+    [--root DIR] [--board-dir DIR]
 
 (``python`` where there is no ``python3``, as on most Windows machines.) The usual way is
 ``roadmap_state.py board start``, which records the board in the state file.
 
 Each ``--state`` is a ``<repo>/docs/roadmap/<slug>.md`` file (resolved against the cwd); each
-gets one tab. The board imports ``roadmap_state`` in-process and calls ``gather_status`` every
-few seconds; it serves the page, ``/api/state`` and ``/api/events`` (server-sent events) on
-127.0.0.1 only.
+gets one tab. ``--root`` stands for the cwd as the repository of a state with no path (default: the
+cwd); ``board start`` passes home there and starts the board in ``--board-dir`` (default
+``roadmap_state.board_dir()``, in the data folder), so the board holds nothing open in home. The
+board imports ``roadmap_state`` in-process and calls ``gather_status`` every few seconds; it serves
+the page, ``/api/state`` and ``/api/events`` (server-sent events) on 127.0.0.1 only, the tools'
+check ``/api/alive``, and ``POST /api/freeze?slug=<slug>`` (``board freeze``): a released roadmap's
+final view is written to ``<board-dir>/<slug>-frozen.json`` and served from then on, with no read of
+the state file, git or gh. Once every roadmap is frozen the board counts its tabs (an open event
+stream, or a request of the page's own ``/api/state?tab=1`` in the last TAB_SEEN_S) and exits
+FROZEN_LINGER_S after the last one closed, or FROZEN_IDLE_S after the freeze when none was open.
 
 Read-only: the board never writes a state file, never fetches, and never runs a git command
 that changes anything. ``gh`` is asked at most once a minute (never with ``--no-gh`` or
@@ -29,6 +37,7 @@ import json
 import logging
 import os
 import re
+import select
 import signal
 import socket
 import sys
@@ -39,6 +48,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, NoReturn
+from urllib.parse import parse_qs
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -270,16 +280,23 @@ def _why(item: dict[str, Any], by_id: dict[str, dict[str, Any]], stale_after: in
 
 def slice_card(
     item: dict[str, Any], by_id: dict[str, dict[str, Any]], log_tail: list[str], stale_after: int,
-    running: bool = False,
+    running: bool = False, home: str = "",
 ) -> dict[str, Any]:
     """One status item as the card board.js renders. `heartbeat` and `tasks` pass through
     from the status payload; without them the sparkline is empty and the counts come from the
-    lead's checklist. `running`: the roadmap's run is on, so a planned or queued slice is waiting."""
+    lead's checklist. `running`: the roadmap's run is on, so a planned or queued slice is waiting.
+    `home`: the home of the slice's repository; a merged slice whose worktree is gone reads its
+    checklist there (the lead commits it before its PR), and its counts from it."""
     slice_id = item.get("id", "")
     waiting = waiting_kind(item, running, by_id)
-    checklist = read_checklist(item.get("worktree", ""), slice_id)
+    worktree = item.get("worktree", "") or ""
+    checklist = read_checklist(worktree, slice_id)
+    from_home = False
+    if not checklist and home and item.get("status") == "merged" and not (worktree and Path(worktree).is_dir()):
+        checklist = read_checklist(home, slice_id)
+        from_home = bool(checklist)
     tasks = item.get("tasks")
-    if not isinstance(tasks, dict):
+    if not isinstance(tasks, dict) or from_home:
         tasks = {"done": sum(1 for c in checklist if c["done"]), "total": len(checklist)}
     heartbeat = item.get("heartbeat")
     token = re.compile(rf"(?<![\w-]){re.escape(slice_id)}(?![\w-])")
@@ -346,19 +363,32 @@ def _gate_open(gate: dict[str, Any]) -> bool:
 GATE_STATE_COLUMN: dict[str, str] = {"waiting": "planning", "ready": "building", "done": "merged"}
 
 
+# what a card says in place of the tick line: a `release` check is asked about by the close; an after-release task
+# (`ready-when` status:released) is done after the release, and on a closed roadmap it stands in `TODOS.md`
+GATE_RELEASE_NOTE = "`/roadmap:done` asks about it."
+GATE_AFTER_NOTE = "done after the release"
+GATE_AFTER_DETAIL = 'Done after the release. It goes into `TODOS.md`, under "{section}".'
+GATE_TODOS_NOTE = "in TODOS.md"
+
+
 def gate_card(
     gate: dict[str, Any], by_id: dict[str, dict[str, Any]], preview_url: str, you_path: str = "",
+    roadmap_status: str = "", slug: str = "", home: str = "",
 ) -> dict[str, Any] | None:
     """A dashed gate card. With the derived `state` it follows the gate: waiting in planning,
     ready in building, done (ticked) in merged. A gate without `state` (an older payload) keeps
     the old rule: None once ticked, else the leftmost column of the unmerged, unparked slices it
-    blocks, or merged when it blocks none of them."""
+    blocks, or merged when it blocks none of them. `line` is the tick command, or "" where none is typed: a
+    `release` check, an after-release task, any task of a closed (`released`) roadmap; `note` (the card) and
+    `detail` (the drawer) say why. `you_path` is left out when empty: a closed roadmap's task file is deleted; on a
+    closed roadmap `look_at` is left out too when it is a path under `home`, which the close may remove."""
     state = gate.get("state", "")
     if state not in GATE_STATE_COLUMN:
         state = ""
     if not state and not _gate_open(gate):
         return None
     blocks = list(dict.fromkeys(rs.split_list(gate.get("blocks", "")) + rs.split_list(gate.get("handoff-blocks", ""))))
+    look_at = str(gate.get("look_at") or "")
     if state:
         column = GATE_STATE_COLUMN[state]
     else:
@@ -375,11 +405,44 @@ def gate_card(
         "ready_when": gate.get("ready-when", "") or "",
         "owner": gate.get("owner", ""), "gate_kind": gate.get("kind") or "advisory", "blocks": blocks,
         "done_when": gate.get("done-when", ""), "preview_url": preview_url, "kickoff": gate.get("kickoff", ""),
-        "line": f"/roadmap:status tick {gate.get('id', '')}",
-        "you_path": you_path,
+        **_gate_line(gate, roadmap_status, slug),
+        **({"you_path": you_path} if you_path else {}),
         # what the owner opens: a URL (a link), an absolute path (a copy button) or a sentence; "" for an older payload
-        "look_at": str(gate.get("look_at") or ""),
+        **({} if roadmap_status == "released" and _path_under(look_at, home) else {"look_at": look_at}),
     }
+
+
+# an absolute path, as board.js tells a path from a URL or a sentence (`lookKind`)
+_ABS_PATH_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|/|\\\\|~)")
+
+
+def _path_under(value: str, home: str) -> bool:
+    """Is `value` an absolute path at or under `home`? Compared as text (home may be gone): forward slashes, no
+    trailing slash, case-folded on Windows."""
+    if not value or not home or not _ABS_PATH_RE.match(value):
+        return False
+
+    def norm(text: str) -> str:
+        text = text.replace("\\", "/").rstrip("/")
+        return text.casefold() if sys.platform == "win32" else text
+
+    path, base = norm(value), norm(home)
+    return path == base or path.startswith(base + "/")
+
+
+def _gate_line(gate: dict[str, Any], roadmap_status: str, slug: str) -> dict[str, str]:
+    """`line`, `note` and `detail` of a gate card (see `gate_card`)."""
+    after = gate.get("kind") == "advisory" and str(gate.get("ready-when") or "").strip() == "status:released"
+    if after:
+        section = rs.todo_heading(slug, "follow-up")[3:]
+        if roadmap_status == "released":
+            return {"line": "", "note": GATE_TODOS_NOTE, "detail": rs.MESSAGE_3_ALREADY[0].format(section=section)}
+        return {"line": "", "note": GATE_AFTER_NOTE, "detail": GATE_AFTER_DETAIL.format(section=section)}
+    if gate.get("kind") == "release":
+        return {"line": "", "note": GATE_RELEASE_NOTE, "detail": GATE_RELEASE_NOTE}
+    if roadmap_status == "released":
+        return {"line": "", "note": "", "detail": ""}
+    return {"line": f"/roadmap:status tick {gate.get('id', '')}", "note": "", "detail": ""}
 
 
 CLOSE_STATES: tuple[str, ...] = ("merged", "tuning", "released")
@@ -388,44 +451,47 @@ _RELEASED_LOG_RE = re.compile(r"^- (\d{4}-\d{2}-\d{2}) \d{2}:\d{2} set header - 
 
 
 def close_card(facts: dict[str, Any]) -> dict[str, Any] | None:
-    """The user's Close card, last in Merged, from `merged` on; None before. `facts`: status,
-    tune_round, preview_url, home, trunk, main (the detected main branch, default `main`),
-    home_created and main_checkout (done is typed from the main checkout when intake made home,
-    since the close removes it), you_path, released_on. `lines` are the three Close lines: done, tune, then where to look
-    and the one folder both are typed in."""
+    """The user's Close card, last in Merged, from `merged` on; None before. `facts`: status, tune_round,
+    preview_url, you_path, released_on, holds (how many tasks hold the close, `close_holds`) and choices (message
+    2's Step 2, `rs.message_two_choices`). `lines` say what the closing message says, in its words: at `merged`
+    while a task holds the close, message 1's clause on the hold; at `merged` otherwise, message 2's two choices;
+    none at `tuning` and `released` (message 3 is the frozen view's `closing_message`)."""
     state = facts.get("status", "")
     if state not in CLOSE_STATES:
         return None
-    home = facts.get("home") or "home"
-    trunk = facts.get("trunk") or "the trunk"
-    main = facts.get("main") or "main"
     preview = facts.get("preview_url") or ""
     tune_round = _int(facts.get("tune_round"))
-    # the state tool's wording for the release `/roadmap:done` makes (`you render`)
-    release = (
-        f"asks once before releasing {trunk} → {main}, then closes" if trunk != main
-        else f"closes; {main} already holds the work"
-    )
+    holds = _int(facts.get("holds"))
+    lines: list[str] = []
     if state == "tuning":
         text = f"Tune round {tune_round} in progress"
     elif state == "released":
         text = f"Closed {facts['released_on']}" if facts.get("released_on") else "Closed"
     else:
         text = "Waiting on you"
-    return {
+        lines = [rs.message_one_hold(holds)] if holds else [str(line) for line in facts.get("choices") or []]
+    card: dict[str, Any] = {
         "kind": "close", "id": "close", "title": "Close", "column": "merged", "owner": "you",
-        "state": state, "tune_round": tune_round, "preview_url": preview, "text": text,
-        "lines": [
-            f"Satisfied: /roadmap:done ({release})",
-            "Not satisfied: /roadmap:tune",
-            (f"Look at {trunk} first ({preview})." if preview else f"Look at {trunk} first.")
-            + (
-                f" Type /roadmap:done from the main checkout, {facts['main_checkout']}; /roadmap:tune from home ({home})."
-                if facts.get("home_created") and facts.get("main_checkout") else f" Type both from {home}."
-            ),
-        ],
-        "you_path": facts.get("you_path") or "",
+        "state": state, "tune_round": tune_round, "preview_url": preview, "text": text, "lines": lines,
     }
+    if facts.get("you_path"):
+        card["you_path"] = facts["you_path"]
+    return card
+
+
+def _close_choices(state: rs.State, status: dict[str, Any]) -> list[str]:
+    """Message 2's Step 1 head line, then its Step 2, for the Close card at `merged`, from the status payload; []
+    when it cannot be read (no trunk in the payload, or git fails). Local git only, never the board itself
+    (`rs.message_two_step_one`, `rs.message_two_choices`)."""
+    if not status.get("trunk"):
+        return []
+    payload = {**status, "main_branch": status.get("main_branch") or "main"}
+    # the checkout that holds the state file: where the state tool resolves anything home does not hold
+    root = Path(state.path).parents[2] if state.path is not None else Path(state.header.get("home") or ".")
+    try:
+        return [rs.message_two_step_one(state, root, payload), *rs.message_two_choices(state, root, payload)]
+    except (rs.RoadmapError, gs.GitStateError, OSError, ValueError, KeyError):
+        return []
 
 
 def strip_status(status: str, tune_round: int) -> str:
@@ -492,8 +558,10 @@ def _banner(state: rs.State, status: dict[str, Any]) -> str:
     for gate in status.get("gates", []):
         if _gate_open(gate) and gate.get("kind") == "release":
             parts.append(f"Release gate: {gate.get('id', '')} — {gate.get('done-when', '')}.")
-    # one command closes a roadmap, whether or not the trunk is main
-    parts.append("Next: /roadmap:done")
+    # one command closes a roadmap, whether or not the trunk is main; never on a closed one, nor while a task holds
+    # the close (the Close card names those tasks first)
+    if (status.get("status") or state.header.get("status", "")) != "released" and not status.get("close_holds"):
+        parts.append("Next: /roadmap:done")
     return " ".join(parts)
 
 
@@ -598,20 +666,26 @@ def roadmap_view(state: rs.State, status: dict[str, Any]) -> dict[str, Any]:
     parked: list[str] = []
     running = (status.get("status") or header.get("status", "")) in ("running", "tuning")
     counts = {"paused": 0, "waiting": 0}
+    # the home of each slice's repository: this one's, or a Repos row's for an `other:<name>` slice
+    own_home = status.get("home") or header.get("home", "") or ""
+    other_homes = {str(r.get("name", "")): str(r.get("home") or "") for r in status.get("repos") or []}
     for entry in slices:
-        card = slice_card(entry, by_id, log_tail, stale_after, running)
+        repo_name = entry.get("repo") or ""
+        card = slice_card(entry, by_id, log_tail, stale_after, running,
+                          home=other_homes.get(repo_name, "") if repo_name else own_home)
         counts["paused"] += card["status"] == "paused"
         counts["waiting"] += bool(card["waiting"])
         if card["column"] in columns:
             columns[card["column"]].append(card)
         else:
             parked.append(card["id"])
-    you_path = status.get("you_path") or ""
+    raw_status = status.get("status") or header.get("status", "")
+    # the close deletes the task file: a closed roadmap's cards name no such path
+    you_path = "" if raw_status == "released" else status.get("you_path") or ""
     for gate in status.get("gates", []):
-        card = gate_card(gate, by_id, preview_url, you_path)
+        card = gate_card(gate, by_id, preview_url, you_path, raw_status, state.slug, own_home)
         if card is not None:
             columns[card["column"]].append(card)
-    raw_status = status.get("status") or header.get("status", "")
     given_round = status.get("tune_round")
     tune_round = given_round if isinstance(given_round, int) and not isinstance(given_round, bool) else _int(
         header.get("tune-round", "0")
@@ -619,11 +693,11 @@ def roadmap_view(state: rs.State, status: dict[str, Any]) -> dict[str, Any]:
     released_on = next(
         (m.group(1) for m in (_RELEASED_LOG_RE.match(line) for line in reversed(_all_log(state))) if m), ""
     )
+    holds = status.get("close_holds") or []
     close = close_card({
-        "status": raw_status, "tune_round": tune_round, "preview_url": preview_url,
-        "home": status.get("home") or header.get("home", ""), "trunk": status.get("trunk") or "",
-        "main": status.get("main_branch") or "", "you_path": you_path, "released_on": released_on,
-        "home_created": status.get("home_created") is True, "main_checkout": status.get("main_checkout") or "",
+        "status": raw_status, "tune_round": tune_round, "preview_url": preview_url, "you_path": you_path,
+        "released_on": released_on, "holds": len(holds),
+        "choices": _close_choices(state, status) if raw_status == "merged" and not holds else [],
     })
     if close is not None:
         columns["merged"].append(close)
@@ -716,14 +790,44 @@ def overlay_pr(fresh: dict[str, Any], cached: dict[str, Any] | None) -> dict[str
     return {**fresh, "slices": slices}
 
 
+def keep_checklists(view: dict[str, Any], last: dict[str, Any] | None) -> dict[str, Any]:
+    """A merged slice card whose checklist reads empty now (its worktree gone, home not yet holding the file)
+    keeps the checklist of the last good view, and its counts."""
+    if not last:
+        return view
+    old = {card.get("id"): card for col in last.get("columns", []) for card in col.get("cards", [])
+           if card.get("kind") == "slice"}
+    for col in view.get("columns", []):
+        for card in col.get("cards", []):
+            prev = old.get(card.get("id"))
+            if (card.get("kind") == "slice" and card.get("status") == "merged" and not card.get("checklist")
+                    and prev is not None and prev.get("checklist")):
+                card["checklist"] = prev["checklist"]
+                card["tasks"] = {"done": sum(1 for c in prev["checklist"] if c.get("done")),
+                                 "total": len(prev["checklist"])}
+    return view
+
+
+def write_whole(path: Path, data: dict[str, Any]) -> None:
+    """`data` as JSON at `path`, whole: a temp file beside it, then replaced in one step."""
+    temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        temp.write_text(json.dumps(data, indent=1), encoding="utf-8")
+        os.replace(temp, path)
+    finally:
+        if temp.exists():
+            temp.unlink()
+
+
 class Poller:
     """Loads every state file and rebuilds the payload each tick; `gh` at most every
-    GH_EVERY_SECONDS. A path that fails keeps its last good view with an `error` note."""
+    GH_EVERY_SECONDS. A path that fails keeps its last good view with an `error` note. A frozen
+    path (`freeze`) is never read again: its view is the one in its frozen file."""
 
     def __init__(
         self, paths: list[Path], root: Path, use_gh: bool = True,
         collect: Callable[[rs.State, Path, bool], dict[str, Any]] = collect_status,
-        clock: Callable[[], float] = time.time,
+        clock: Callable[[], float] = time.time, board_dir: Path | None = None,
     ) -> None:
         self.paths: list[Path] = []
         for path in paths:
@@ -746,41 +850,103 @@ class Poller:
         self._good: dict[Path, tuple[dict[str, Any], str]] = {}
         self._cond = threading.Condition()
         self._tick_lock = threading.Lock()
+        self.board_dir = board_dir
+        self._frozen: dict[Path, dict[str, Any]] = {}  # each frozen path's view, as read back from its file
+        self._frozen_files: dict[Path, Path] = {}
+        self.frozen_at: float | None = None  # time.monotonic() when the last path froze: the tab count starts
+
+    @property
+    def all_frozen(self) -> bool:
+        return bool(self.paths) and all(path in self._frozen for path in self.paths)
 
     def tick(self) -> dict[str, Any]:
         with self._tick_lock:
+            return self._tick_locked()
+
+    def _tick_locked(self) -> dict[str, Any]:
+        now = self.clock()
+        ask_gh = self.use_gh and not self.all_frozen and now - self._last_gh >= GH_EVERY_SECONDS
+        views: list[dict[str, Any]] = []
+        for path in self.paths:
+            if path in self._frozen:
+                views.append(self._frozen[path])
+                continue
+            try:
+                state = load_state_file(path)
+                status = overlay_pr(self.collect(state, state_repo(state, self.root), ask_gh),
+                                    self._gh_status.get(path))
+                if ask_gh:
+                    self._gh_status[path] = status
+                view = keep_checklists(roadmap_view(state, status), self._good.get(path, (None, ""))[0])
+                self._good[path] = (view, datetime.fromtimestamp(now).strftime("%H:%M:%S"))
+            except (rs.RoadmapError, gs.GitStateError, OSError, ValueError) as exc:
+                if path not in self._good:
+                    raise
+                last, when = self._good[path]
+                view = {**last, "error": f"{exc} (showing data from {when})"}
+            views.append(view)
+        if ask_gh:
+            self._last_gh = now
+        payload: dict[str, Any] = {
+            "generated_at": datetime.fromtimestamp(now).isoformat(timespec="seconds"), "roadmaps": views,
+        }
+        if self.all_frozen:
+            payload["frozen"] = True
+        with self._cond:
+            changed = views != self.payload["roadmaps"]
+            self.payload = payload
+            self.ticks += 1
+            self.checked = payload["generated_at"]
+            self._checked_at = now
+            if changed:
+                self.version += 1
+                self.changed_at = payload["generated_at"]
+            self._cond.notify_all()  # the tick event wakes on every tick, the state event on a new version
+        return payload
+
+    def freeze(self, slug: str) -> tuple[int, dict[str, Any]]:
+        """`board freeze` for one roadmap of this board: (HTTP code, answer). Under the tick lock, so no poll runs
+        meanwhile and none runs after: the state file is read once more and must read `released` (else 409 and
+        why: a stray request never stops a live board's polling), the status is collected git-only, and the view
+        gains `frozen` and `closing_message` (the state tool's `next_block`: message 3). The payload is written
+        whole to `<board_dir>/<slug>-frozen.json` and read back; from then on that view is all this path shows.
+        Freezing a frozen roadmap again answers the same file."""
+        with self._tick_lock:
+            path = next((p for p in self.paths if p.stem == slug), None)
+            if path is None:
+                return 404, {"frozen": False, "why": f"this board shows no roadmap {slug}"}
+            if path in self._frozen:
+                return 200, {"frozen": True, "file": str(self._frozen_files[path])}
+            if self.board_dir is None:
+                return 409, {"frozen": False, "why": "this board has no folder for a frozen view"}
+            try:
+                state = load_state_file(path)
+                word = state.header.get("status", "")
+                if word != "released":
+                    return 409, {"frozen": False, "why": f"roadmap {slug} is {word or 'without a status'}, not released: "
+                                                       "only a released roadmap is frozen"}
+                repo = state_repo(state, self.root)
+                status = overlay_pr(self.collect(state, repo, False), self._gh_status.get(path))
+                view = keep_checklists(roadmap_view(state, status), self._good.get(path, (None, ""))[0])
+                closing = rs.next_block(state, repo, status)
+            except (rs.RoadmapError, gs.GitStateError, OSError, ValueError) as exc:
+                return 500, {"frozen": False, "why": f"the board could not read roadmap {slug}: {exc}"}
             now = self.clock()
-            ask_gh = self.use_gh and now - self._last_gh >= GH_EVERY_SECONDS
-            views: list[dict[str, Any]] = []
-            for path in self.paths:
-                try:
-                    state = load_state_file(path)
-                    status = overlay_pr(self.collect(state, state_repo(state, self.root), ask_gh),
-                                        self._gh_status.get(path))
-                    if ask_gh:
-                        self._gh_status[path] = status
-                    view = roadmap_view(state, status)
-                    self._good[path] = (view, datetime.fromtimestamp(now).strftime("%H:%M:%S"))
-                except (rs.RoadmapError, gs.GitStateError, OSError, ValueError) as exc:
-                    if path not in self._good:
-                        raise
-                    last, when = self._good[path]
-                    view = {**last, "error": f"{exc} (showing data from {when})"}
-                views.append(view)
-            if ask_gh:
-                self._last_gh = now
-            payload = {"generated_at": datetime.fromtimestamp(now).isoformat(timespec="seconds"), "roadmaps": views}
-            with self._cond:
-                changed = views != self.payload["roadmaps"]
-                self.payload = payload
-                self.ticks += 1
-                self.checked = payload["generated_at"]
-                self._checked_at = now
-                if changed:
-                    self.version += 1
-                    self.changed_at = payload["generated_at"]
-                self._cond.notify_all()  # the tick event wakes on every tick, the state event on a new version
-            return payload
+            frozen_view = {**view, "frozen": True, "closing_message": closing, "error": ""}
+            target = rs.board_frozen_file(self.board_dir, slug)
+            try:
+                self.board_dir.mkdir(parents=True, exist_ok=True)
+                write_whole(target, {"generated_at": datetime.fromtimestamp(now).isoformat(timespec="seconds"),
+                                     "frozen": True, "roadmaps": [frozen_view]})
+                loaded = json.loads(target.read_text(encoding="utf-8"))["roadmaps"][0]
+            except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
+                return 500, {"frozen": False, "why": f"the frozen view could not be written to {target}: {exc}"}
+            self._frozen[path] = loaded
+            self._frozen_files[path] = target
+            if self.all_frozen:
+                self.frozen_at = time.monotonic()
+            self._tick_locked()
+            return 200, {"frozen": True, "file": str(target)}
 
     def wait_for_change(self, seen: int, timeout: float) -> int:
         """Block until `version > seen` or `timeout` seconds pass; the current version."""
@@ -814,6 +980,80 @@ class Poller:
 
 
 # --------------------------------------------------------------------------
+# tabs: counted only once every roadmap of the board is frozen
+# --------------------------------------------------------------------------
+
+
+def _env_seconds(name: str, default: float) -> float:
+    """A duration from the environment (the tests shorten them), else `default`; a value that is no positive
+    number is ignored."""
+    try:
+        value = float(os.environ.get(name, ""))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+# a page's own state request keeps its tab counted this long (the page polls every 5 s without an event stream)
+TAB_SEEN_S = _env_seconds("ROADMAP_BOARD_TAB_S", 30.0)
+# after the freeze: the board exits this long after its last tab closed ...
+FROZEN_LINGER_S = _env_seconds("ROADMAP_BOARD_LINGER_S", 120.0)
+# ... or this long after the freeze when no tab was open then or since
+FROZEN_IDLE_S = _env_seconds("ROADMAP_BOARD_IDLE_S", 1800.0)
+WATCH_STEP_S = 0.25  # how often the tab watch looks
+STREAM_CHECK_S = 0.5  # how often an event stream looks whether its tab has gone
+
+
+class TabWatch:
+    """The page's open tabs: open event streams, and the last state request the page marked as its own
+    (`/api/state?tab=1`). The tools' check path and an unmarked state request never count. Times are
+    `time.monotonic()`."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.streams = 0
+        self.page_at: float | None = None  # the page's last state request
+        self.closed_at: float | None = None  # when the last stream closed
+
+    def stream_opened(self) -> None:
+        with self._lock:
+            self.streams += 1
+
+    def stream_closed(self, now: float) -> None:
+        with self._lock:
+            self.streams = max(0, self.streams - 1)
+            self.closed_at = now
+
+    def page_request(self, now: float) -> None:
+        with self._lock:
+            self.page_at = now
+
+    def due(self, now: float, frozen_at: float | None) -> bool:
+        """Is it time to exit? Never before the freeze (`frozen_at` None), never while a tab is open (a stream,
+        or a page request within TAB_SEEN_S). A tab open at the freeze or since: FROZEN_LINGER_S after the last
+        one closed (a page request's tab closes TAB_SEEN_S after it). None: FROZEN_IDLE_S after the freeze."""
+        if frozen_at is None:
+            return False
+        with self._lock:
+            if self.streams > 0 or (self.page_at is not None and now - self.page_at < TAB_SEEN_S):
+                return False
+            ends = [t for t in (self.closed_at, None if self.page_at is None else self.page_at + TAB_SEEN_S)
+                    if t is not None]
+            last = max(ends) if ends else None
+        if last is not None and last >= frozen_at:
+            return now - last >= FROZEN_LINGER_S
+        return now - frozen_at >= FROZEN_IDLE_S
+
+
+def watch_tabs(poller: Poller, tabs: TabWatch, shut: Callable[[], None], stop: threading.Event) -> None:
+    """Every WATCH_STEP_S until `stop`: once `tabs.due`, `shut` (the stop signal's own path) and return."""
+    while not stop.wait(WATCH_STEP_S):
+        if tabs.due(time.monotonic(), poller.frozen_at):
+            shut()
+            return
+
+
+# --------------------------------------------------------------------------
 # HTTP server and CLI
 # --------------------------------------------------------------------------
 
@@ -842,6 +1082,7 @@ class BoardServer(ThreadingHTTPServer):
 
     def __init__(self, address: tuple[str, int], poller: Poller) -> None:
         self.poller = poller
+        self.tabs = TabWatch()
         super().__init__(address, BoardHandler)
 
     def server_bind(self) -> None:
@@ -860,7 +1101,8 @@ class BoardServer(ThreadingHTTPServer):
 
 
 class BoardHandler(BaseHTTPRequestHandler):
-    """GET only: the three static files, `/api/state`, and the `/api/events` stream."""
+    """GET: the three static files, `/api/state` (`?tab=1`: the page's own), the tools' `/api/alive`, and the
+    `/api/events` stream. POST: `/api/freeze?slug=<slug>` only."""
 
     server: BoardServer
 
@@ -885,6 +1127,9 @@ class BoardHandler(BaseHTTPRequestHandler):
         host = (self.headers.get("Host") or "").strip().lower()
         return host in {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
 
+    def _query(self) -> dict[str, list[str]]:
+        return parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
+
     def do_GET(self) -> None:  # noqa: N802
         path = self.path.split("?", 1)[0]
         try:
@@ -893,7 +1138,16 @@ class BoardHandler(BaseHTTPRequestHandler):
             elif path in STATIC:
                 name, content_type = STATIC[path]
                 self._send(200, (BOARD_DIR / name).read_bytes(), content_type)
+            elif path == "/api/alive":
+                # the tools' check (`board_alive`, `board_build_of`): never a tab; never takes the tick lock, as
+                # the freeze's closing message asks it from inside the lock
+                poller = self.server.poller
+                body = {"slugs": [view.get("slug", "") for view in poller.payload["roadmaps"]], "pid": os.getpid(),
+                        "build": BUILD, "frozen": poller.all_frozen, "cwd": os.getcwd()}
+                self._send(200, json.dumps(body).encode("utf-8"), "application/json")
             elif path == "/api/state":
+                if self._query().get("tab") == ["1"]:
+                    self.server.tabs.page_request(time.monotonic())
                 # `pid` is the serving interpreter's own, the one `board stop` must signal
                 # `build`, `checked` and `changed` are the board's own, outside the views the dedupe compares
                 poller = self.server.poller
@@ -917,7 +1171,25 @@ class BoardHandler(BaseHTTPRequestHandler):
         except _CLIENT_GONE:
             self.close_connection = True
 
-    do_HEAD = do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = _not_allowed  # noqa: N815
+    do_HEAD = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = _not_allowed  # noqa: N815
+
+    def do_POST(self) -> None:  # noqa: N802
+        """`/api/freeze?slug=<slug>` (`Poller.freeze`); any other path is not allowed."""
+        if self.path.split("?", 1)[0] != "/api/freeze":
+            self._not_allowed()
+            return
+        try:
+            if not self._host_ok():
+                self._send(403, b"forbidden host\n", "text/plain; charset=utf-8")
+                return
+            length = self.headers.get("Content-Length") or "0"
+            if length.isdigit() and 0 < int(length) <= 65536:
+                self.rfile.read(int(length))  # a body is never used
+            slug = (self._query().get("slug") or [""])[0]
+            code, answer = self.server.poller.freeze(slug)
+            self._send(code, json.dumps(answer).encode("utf-8"), "application/json")
+        except _CLIENT_GONE:
+            self.close_connection = True
 
     def _push(self, payload: dict[str, Any]) -> None:
         self.wfile.write(b"event: state\ndata: " + json.dumps(payload).encode("utf-8") + b"\n\n")
@@ -928,30 +1200,46 @@ class BoardHandler(BaseHTTPRequestHandler):
         self.wfile.write(b"event: tick\ndata: " + facts.encode("utf-8") + b"\n\n")
         self.wfile.flush()
 
+    def _client_gone(self) -> bool:
+        """The page never writes on its event stream: a readable socket is a closed one (EOF or a reset)."""
+        try:
+            readable, _, _ = select.select([self.connection], [], [], 0)
+            return bool(readable) and self.connection.recv(1, socket.MSG_PEEK) == b""
+        except (OSError, ValueError):
+            return True
+
     def _events(self) -> None:
         """`event: state` now and on every version change; `event: tick` now and every TICK_SECONDS after
         (a slow poll does not hold it back: it carries the last `checked`, and `lag` says how old that is).
-        A closed tab surfaces as a write error, which ends this request quietly."""
+        A closed tab ends this request quietly: seen within STREAM_CHECK_S, or as a write error. The stream
+        is an open tab (`TabWatch`) while it lasts."""
         poller = self.server.poller
+        tabs = self.server.tabs
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.close_connection = True
-        seen = poller.version
-        self._push(poller.payload)
-        self._push_tick()
-        while True:
-            deadline = time.monotonic() + TICK_SECONDS
-            while seen == poller.version and time.monotonic() < deadline:
-                poller.wait_for_change(seen, max(0.0, deadline - time.monotonic()))
-            if poller.version > seen:
-                seen = poller.version
-                self._push(poller.payload)
+        tabs.stream_opened()
+        try:
+            seen = poller.version
+            self._push(poller.payload)
             self._push_tick()
+            while True:
+                deadline = time.monotonic() + TICK_SECONDS
+                while seen == poller.version and time.monotonic() < deadline:
+                    poller.wait_for_change(seen, min(STREAM_CHECK_S, max(0.0, deadline - time.monotonic())))
+                    if self._client_gone():
+                        return
+                if poller.version > seen:
+                    seen = poller.version
+                    self._push(poller.payload)
+                self._push_tick()
+        finally:
+            tabs.stream_closed(time.monotonic())
 
 
-def make_server(poller: Poller, port: int | None) -> ThreadingHTTPServer:
+def make_server(poller: Poller, port: int | None) -> BoardServer:
     """Bind 127.0.0.1: exactly `port`, or the first free port of PORT_RANGE."""
     if port is not None:
         try:
@@ -978,6 +1266,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=None, help=f"bind exactly this port (default: first free "
                         f"in {PORT_RANGE.start}..{PORT_RANGE.stop - 1})")
     parser.add_argument("--no-gh", action="store_true", help="never ask gh (ROADMAP_NO_GH=1 does the same)")
+    parser.add_argument("--root", default=None, metavar="DIR",
+                        help="the repository of a state with no path (default: the working folder)")
+    parser.add_argument("--board-dir", dest="board_dir", default=None, metavar="DIR",
+                        help="where board freeze writes the final view (default: the board folder of the data folder)")
     return parser
 
 
@@ -1011,8 +1303,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         args = build_parser().parse_args(argv)
         use_gh = not args.no_gh and not gs._env_off("ROADMAP_NO_GH")
+        root = Path(args.root).resolve() if args.root else Path.cwd()
+        board_dir = Path(args.board_dir).resolve() if args.board_dir else rs.board_dir()
         # the first tick is git-only so startup stays fast; the first background tick asks gh
-        poller = Poller([Path(p).resolve() for p in args.state], Path.cwd(), use_gh=False)
+        poller = Poller([Path(p).resolve() for p in args.state], root, use_gh=False, board_dir=board_dir)
         poller.tick()
         poller.use_gh = use_gh
         server = make_server(poller, args.port)
@@ -1024,14 +1318,19 @@ def main(argv: list[str] | None = None) -> int:
     stop = threading.Event()
     threading.Thread(target=poller.run, args=(stop,), name="poller", daemon=True).start()
 
-    def on_signal(signum: int, frame: Any) -> None:
+    def shut() -> None:
         stop.set()
         # shutdown() blocks until serve_forever returns, so never call it on the serving thread
         threading.Thread(target=server.shutdown, daemon=True).start()
 
+    def on_signal(signum: int, frame: Any) -> None:
+        shut()
+
     for name in ("SIGTERM", "SIGINT", "SIGBREAK"):
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), on_signal)
+    # after the freeze, the last tab closing ends the board by the stop signal's own path
+    threading.Thread(target=watch_tabs, args=(poller, server.tabs, shut, stop), name="tabs", daemon=True).start()
     # only now: whoever reads the startup line may send the stop signal at once, and before the
     # handlers are set its default action ends the board (exit -15; 0xC000013A on Windows)
     started.set()

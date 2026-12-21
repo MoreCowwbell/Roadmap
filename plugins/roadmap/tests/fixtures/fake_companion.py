@@ -47,7 +47,9 @@ Env `FAKE_CODEX_ENV_OUT=<file>`: every call writes the values of `MSYS_NO_PATHCO
 
 Env `FAKE_CODEX_WORKER_S=<seconds>` with `FAKE_CODEX_WORKER_PID=<file>`: `task` first starts a
 worker that holds this process's stdout and stderr for that many seconds, as the real
-companion's detached worker does on Windows, and writes the worker's pid to the file.
+companion's detached worker does on Windows, and writes the worker's pid to the file. The worker
+ends early once `<file>.stop` exists, so a test ends it without signalling a pid that may be
+another process's by then.
 """
 
 from __future__ import annotations
@@ -119,8 +121,11 @@ def main(argv: list[str]) -> int:
         worker_s = os.environ.get("FAKE_CODEX_WORKER_S")
         if worker_s:
             sys.stdout.flush()
+            stop = os.environ["FAKE_CODEX_WORKER_PID"] + ".stop"
+            wait = (f"import os, time; end = time.monotonic() + {float(worker_s)}\n"
+                    f"while time.monotonic() < end and not os.path.exists({stop!r}): time.sleep(0.1)")
             worker = subprocess.Popen(
-                [sys.executable, "-c", f"import time; time.sleep({float(worker_s)})"],
+                [sys.executable, "-c", wait],
                 stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=sys.stderr,
             )
             Path(os.environ["FAKE_CODEX_WORKER_PID"]).write_text(str(worker.pid), encoding="utf-8")

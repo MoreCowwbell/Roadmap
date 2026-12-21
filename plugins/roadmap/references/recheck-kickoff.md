@@ -6,7 +6,7 @@ $recheck_commits
 5. Validate the handoff block again with `$state handoff $plan_path` until it prints `"id": "$id"`; its shape is in `$handoff_ref`.
 6. Do not run a Codex review: the plan was reviewed when it was written, and this pass only brings it up to date. Report `- codex: off`.
 7. Stop list: a change that the plan cannot absorb (a slice's interface is gone, or what the plan builds on no longer exists), or one check that fails three distinct fixes: stop, change nothing more, and report `blocked` with the concerns. Subagents: none. Never print a secret value, in the spec, the plan or the report; check a key by name only: `grep -c '^KEY=' .env`.
-8. End with exactly this block, written with the Write tool to `$report_path`; then reply with exactly two lines as the last thing you say: `report: $report_path` and `status: <the block's status>`. If that file cannot be written, reply with the block itself instead:
+8. End with exactly this block, written with the Write tool to `$report_path`; then reply with exactly two lines as the last thing you say: `report: $report_path` and `status: <the block's status>`. If the Write tool refuses your report file, from that refusal on never write it another way: no shell command, no other tool, no other file name. Keep your failed-attempt lines, and reply once, in place of the two lines and as the last thing you say: start the reply with the block below, then write a line `## Attempts` and those lines under it, so a reply cut short loses attempt lines, never the block. The orchestrator saves that reply as your report file. The block:
 
     ## Planner report
     - slice: $id

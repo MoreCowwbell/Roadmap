@@ -1830,3 +1830,77 @@ def test_next_on_a_roadmap_from_before_the_update_closed_on_dev_reads_as_before(
     assert "status: merged" in (ws / rel).read_text(encoding="utf-8") and git(ws, "branch", "--show-current") == "main"
     brief = rs.next_brief(ws)
     assert brief == {**_taken_from_here_brief(brief, ws), "where": "No roadmap is open in this repository."}
+
+
+# --------------------------------------------------------------------------
+# the follow-up sections of two roadmaps through a replayed push (task 2.2, ruling 8)
+# --------------------------------------------------------------------------
+
+def _follow_up_gates(clone: Path, slug: str, ids: tuple[str, ...], kickoff: str, done_when: str) -> None:
+    """After-release tasks of one roadmap, each with the same when, steps and done-when."""
+    for ident in ids:
+        state = rs.load_state(clone, slug)
+        state.gates.append(rs._blank_gate(id=ident, title=f"Deploy {ident}", kickoff=kickoff,
+                                          **{"done-when": done_when, "ready-when": "status:released"}))
+        rs.save_state(state)
+
+
+def _body(kickoff: str, done_when: str) -> list[str]:
+    when, step = kickoff.split("; ")
+    return [f"  - {when}.", "  - Do this:", f"    1. {step}.", f"  - Done when: {done_when}"]
+
+
+@needs_git
+@pytest.mark.parametrize("alpha, beta", [
+    pytest.param(("When: Saturday; Run the feed script", "the feed is fresh"),
+                 ("When: Sunday; Run the mail script", "the mail went out"), id="own-lines"),
+    pytest.param(("When: Saturday; Run the feed script", "the job ran once"),
+                 ("When: Sunday; Run the mail script", "the job ran once"), id="same-last-line"),
+    pytest.param(("When: Saturday; Run the deploy script", "the job ran once"),
+                 ("When: Saturday; Run the deploy script", "the job ran once"), id="same-lines"),
+])
+def test_a_replay_keeps_each_follow_up_item_with_its_own_lines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, alpha: tuple[str, str], beta: tuple[str, str],
+) -> None:
+    """Ana and Ben each write their roadmap's follow-up section, two items each, the `Do this:` line in all four;
+    Ben pushes first and Ana's push is replayed, and the replay settles the conflict in TODOS.md task by task.
+    Every item keeps its own indented lines directly under it, and no line is lost or doubled, also when the two
+    sections end on the same line or hold the same run of lines (git's union merge wrote those only once)."""
+    monkeypatch.setenv("ROADMAP_NO_GH", "1")
+    monkeypatch.delenv("ROADMAP_NO_FETCH", raising=False)
+    monkeypatch.delenv("GITSTATE_NO_FETCH", raising=False)
+    origin, a, b = make_team(tmp_path)
+    alpha_triage = tmp_path / "alpha.json"
+    alpha_triage.write_text(json.dumps(TRIAGE), encoding="utf-8")
+    as_installation(monkeypatch, "ana-pc")
+    _ok(a, "init", "alpha", "--home", str(a), "--from", str(alpha_triage))
+    _ok(a, "todo", "add", "--from", str(_triage(tmp_path, "alpha-todo", ("api",), todo_new=True)))
+    _commit(a, "alpha", "docs/roadmap", "TODOS.md")
+    assert _ok(a, "trunk", "push")["pushed"] is True
+    as_installation(monkeypatch, "ben-pc")
+    git(b, "pull", "-q", "--ff-only", "origin", "main")
+    _ok(b, "init", "beta", "--home", str(b), "--from", str(_triage(tmp_path, "beta", ("search", "export"))))
+    _commit(b, "beta", "docs/roadmap")
+    assert _ok(b, "trunk", "push")["pushed"] is True
+
+    as_installation(monkeypatch, "ana-pc")  # Ana has not pulled Ben's commit
+    _follow_up_gates(a, "alpha", ("feed", "index"), *alpha)
+    assert _ok(a, "todo", "sync")["added"] == ["feed", "index"]
+    _commit(a, "alpha", "docs/roadmap", "TODOS.md")
+    as_installation(monkeypatch, "ben-pc")
+    _follow_up_gates(b, "beta", ("mail", "queue"), *beta)
+    assert _ok(b, "todo", "sync")["added"] == ["mail", "queue"]
+    _commit(b, "beta", "docs/roadmap", "TODOS.md")
+    assert _ok(b, "trunk", "push") == {"pushed": True, "replayed": 0, "recompile": False}
+    as_installation(monkeypatch, "ana-pc")
+    assert _ok(a, "trunk", "push") == {"pushed": True, "replayed": 1, "recompile": False}
+
+    lines = _show(origin, "TODOS.md").splitlines()
+    for slug, ident, body in (("alpha", "feed", _body(*alpha)), ("alpha", "index", _body(*alpha)),
+                              ("beta", "mail", _body(*beta)), ("beta", "queue", _body(*beta))):
+        at = lines.index(f"- [ ] Deploy {ident} (roadmap {slug}: {ident})")
+        assert lines[at + 1:at + 1 + len(body)] == body, (ident, "\n".join(lines))
+    for slug in ("alpha", "beta"):
+        assert lines.count(f"## Roadmap {slug}: follow-up") == 1
+    assert lines.count("  - Do this:") == 4 and len([line for line in lines if line.strip()]) == 2 + 2 * (1 + 2 * 5)
+    assert git(origin, "rev-list", "--merges", "main") == "" and git(a, "status", "--porcelain") == ""

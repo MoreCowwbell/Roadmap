@@ -425,9 +425,36 @@ def test_board_selftest_leaves_no_process(monkeypatch: pytest.MonkeyPatch) -> No
         assert not doctor.pid_alive(pid), f"board pid {pid} still running"
         assert not rs.board_alive(result["url"], doctor.SELFTEST_SLUG, timeout=0.5)
         assert os.environ.get("ROADMAP_NO_GH") is None, "the selftest restores the environment"
-    finally:
-        if isinstance(pid, int) and doctor.pid_alive(pid):
+    finally:  # only a board that still answers as this one: a pid alone may be another process's by now
+        if isinstance(pid, int) and result.get("url") and rs.board_alive(result["url"], doctor.SELFTEST_SLUG, pid=pid):
             os.kill(pid, 15)
+
+
+def test_selftest_stop_never_signals_a_pid_that_does_not_answer_as_the_board(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A pid still running after `board stop` is signalled only while the board's URL answers with the selftest's
+    slug and that pid: a board that ended may have left its pid to another process, which is never killed."""
+    kills: List[Any] = []
+    asked: List[Any] = []
+    monkeypatch.setattr(doctor, "SELFTEST_STOP_S", 0.2)
+    monkeypatch.setattr(doctor, "pid_alive", lambda pid: True)  # the pid runs: a stranger's now
+    monkeypatch.setattr(doctor.os, "kill", lambda pid, sig: kills.append((pid, sig)))
+
+    class FakeRs:
+        @staticmethod
+        def board_stop(state: Any) -> Dict[str, bool]:
+            return {"stopped": False}
+
+        @staticmethod
+        def board_alive(url: str, slug: str, pid: Optional[int] = None) -> bool:
+            asked.append((url, slug, pid))
+            return answers
+
+    answers = False
+    assert doctor._stop_board(FakeRs, None, 4242, "http://127.0.0.1:5301/") is False
+    assert kills == [] and asked == [("http://127.0.0.1:5301/", doctor.SELFTEST_SLUG, 4242)]
+    answers = True  # the board itself still answers with that pid: it is stopped
+    assert doctor._stop_board(FakeRs, None, 4242, "http://127.0.0.1:5301/") is False
+    assert kills == [(4242, doctor.signal.SIGTERM)]
 
 
 @needs_git
@@ -452,9 +479,10 @@ def test_board_selftest_through_the_cli(tmp_path: Path) -> None:
     try:
         assert (result["started"], result["served"], result["opened"], result["stopped"]) == (True, True, False, True)
         assert not doctor.pid_alive(result["pid"])
-    finally:
-        if isinstance(result.get("pid"), int) and doctor.pid_alive(result["pid"]):
-            os.kill(result["pid"], 15)
+    finally:  # only a board that still answers as this one: a pid alone may be another process's by now
+        pid = result.get("pid")
+        if isinstance(pid, int) and result.get("url") and rs.board_alive(result["url"], doctor.SELFTEST_SLUG, pid=pid):
+            os.kill(pid, 15)
 
 
 # --------------------------------------------------------------------------

@@ -164,3 +164,16 @@ html, body { margin: 0; background: #0b0b0c; }
 
 /* footer: the stamp turns orange when the ticks stop */
 .rm .foot .warn { color: #F97316; font-weight: 600; }
+
+/* save a copy: last in the strip, loudest on a frozen (closed) board */
+.rm .top .save { display: flex; gap: 8px; align-items: center; }
+.rm .top .save button { background: #26262a; border: 1px solid #38383d; border-radius: 6px; color: #c9c9c9; font: inherit; padding: 4px 10px; cursor: pointer; }
+.rm .top .save button:hover { color: #f5f5f5; border-color: #8ab4f8; }
+.rm .top .save.now button { color: #F97316; border-color: #F97316; font-weight: 600; }
+
+/* a closing message's words: bold and code as the message has them, a gap for a blank line */
+.rm strong { color: #f5f5f5; font-weight: 600; }
+.drawer .msg div { padding: 1px 0; }
+.drawer .msg .gap { height: 8px; }
+.drawer .act.calm { background: #19191c; border-color: #2e2e32; color: #c9c9c9; }
+.drawer .act.calm .mono { display: inline; margin-top: 0; }

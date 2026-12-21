@@ -9,7 +9,11 @@ counts your ready gates (`2 yours now`). A status from before gate states places
 in the leftmost column of the unmerged slices it holds, Merged when it holds none, and hides a
 ticked one. Each card shows the slice's one-sentence description under its
 title; a tune slice carries a `tune` badge. From `merged` on, a dashed Close card ends the Merged
-column with what to type next; it turns green at `released`. A strip on top shows the wave, live leads, attention counts and
+column with what the closing message says, in its words: how many manual tasks come before the
+review, or the two choices (`/roadmap:done`, `/roadmap:tune`) and where to type them. It turns
+green at `released`, and its drawer then holds the closing message. A `release` check reads
+`/roadmap:done asks about it`; a task done after the release reads so, and `in TODOS.md` once the
+roadmap is closed. A strip on top shows the wave, live leads, attention counts and
 the last log line. Click a card to open a drawer with why it is in that state, the lead's
 checklist, its dependencies, worktree and recent log lines. Hover a card to draw its links and
 fade the rest: purple lines from its left edge to what it needs, blue lines from its right edge to
@@ -18,11 +22,22 @@ other card is merged, dashed until then.
 
 A slice built in another repository carries that repository's name as a badge; its drawer shows that repository's home and trunk.
 
+## Save a copy
+
+The button **Save a copy** at the end of the strip downloads one HTML file,
+`roadmap-<slug>-<date>.html`, that opens from disk with the board stopped: every tab, card and
+drawer as the page showed them, with no live data. Its footer says when it was saved and that it
+holds paths on this computer. The page builds it from the board's own files and the data it
+holds; when the board does not answer, it says so and saves nothing.
+
 ## Start it
 
-`/roadmap:run` starts it for you. To start it by hand, run this from home (the checkout that
-holds the state file), with the roadmap plugin's folder in `"${CLAUDE_PLUGIN_ROOT}"`. If `python3`
-is not found (usual on Windows), run the same command with `python`.
+`/roadmap:run` starts it for you, with
+`python3 "${CLAUDE_PLUGIN_ROOT}/scripts/roadmap_state.py" --data "${CLAUDE_PLUGIN_DATA}" board start`
+from home (the checkout that holds the state file). The board runs in the plugin's data folder
+(`<data>/board`), never in home, so the close can remove home while it runs. To start it by
+hand, with the roadmap plugin's folder in `"${CLAUDE_PLUGIN_ROOT}"` (if `python3` is not found,
+usual on Windows, use `python`):
 
     python3 "${CLAUDE_PLUGIN_ROOT}/scripts/roadmap_board.py" --state docs/roadmap/<slug>.md
 
@@ -35,7 +50,17 @@ startup, for example `{"url": "http://127.0.0.1:5301/", ...}`. Open it in a brow
 
 The board binds 127.0.0.1 only. It never writes the state file and never runs `git fetch` or
 any git command that changes anything. It refreshes every 5 seconds and asks `gh` about pull
-requests at most once a minute.
+requests at most once a minute. The tools ask `/api/alive` whether it answers; that check never
+counts as an open tab.
+
+## The frozen view
+
+`/roadmap:done` runs `board freeze` once the roadmap is released, before it removes anything.
+The board writes the final view, with the closing message, to `<data>/board/<slug>-frozen.json`
+and from then on shows only that file. A frozen view names neither the task file, which the
+close deletes, nor a look-at path under home, which the close may remove. After the freeze the
+board counts its tabs: it stops 2 minutes after the last one closes, or 30 minutes after the
+freeze if none was open.
 
 ## Stop it
 

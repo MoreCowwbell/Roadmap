@@ -10,13 +10,14 @@ write `STATE` out in full in every command you run.
 ## Readiness (part of section 5)
 
 **Readiness.** A gate's `ready-when` says when the user can do it: at once (empty), once named
-slices merge (`merged:<id>,...`), or at the roadmap's merge (`status:merged`, the default for
-a `release` gate). The status payload gives each gate a `state`: `waiting`, `ready` or `done`.
+slices merge (`merged:<id>,...`), at the roadmap's merge (`status:merged`, the default for
+a `release` gate), or after the release (`status:released`, an `advisory` gate only, never ready
+during the run). The status payload gives each gate a `state`: `waiting`, `ready` or `done`.
 After every merge (§9 step 2, §10 step 4) and at the tail (`references/tail.md` step 6), run
 `STATE gates ready`. It returns the user's gates that just turned ready, logs
 `gate <id> ready` once for each and rewrites the instruction file: print each of its `lines`
-(`Ready for you now: <title> — <instruction file>`) once, as it comes, and make the
-bookkeeping commit with the merge's. A second call returns nothing new.
+(`Ready for you now: <title> — <instruction file>`) once, as it comes (not at the tail: its
+closing message counts the tasks), and make the bookkeeping commit with the merge's. A second call returns nothing new.
 
 ## Restarts (part of section 9)
 
@@ -176,6 +177,19 @@ is a stop whatever else it says (§15).
      "The CI rerun"). A refusal is not a stop: the slice is simply not built yet for early
      planning.
 
+**A repeated report.** This holds for every agent: a lead, a planner and every other. A notification from an agent
+whose report of the same launch was already parsed, that carries nothing new (the same report again, or a note that
+nothing changed), gets no action and no chat line. A report that differs from the parsed one (a concern added, a
+tree made clean) is new: parse it as the first one was, unless the agent's `agent end` has run or it is a lead
+whose slice is merged. Such a report gets no `agent end` and no `pr-check` (the first is refused, the second fails
+on a merged PR): write `late report <name>: <what changed>` with the Write tool to `<scratchpad>/late-<name>.txt`
+and run `STATE log --from "<scratchpad>/late-<name>.txt"`, and nothing else. The reply to a message the
+orchestrator sent that agent (the dirty tree, a nudge) is never a repeat, even when it reads the same.
+
+**Slice counts in chat.** Every number of slices written in chat (merged, building, planned, left) is read from
+`STATE brief`, run at that moment: `merged=<merged slices>/<all slices>` on its first line, and one line per slice
+that is not merged, with its status. Never take a count from memory or from the notifications.
+
 ## The dirty tree (part of section 9)
 
    - **Clean tree.** A non-empty `dirty_paths` means the lead left work outside its commits, so
@@ -252,7 +266,8 @@ the wave together and records the known ones), and a probe of the search by `STA
    ```
 
    The `Look at:` line is printed only when the item's `look_at` is not empty: it holds the
-   absolute path or the URL the slice's lead named, or the sentence that the slice named no file.
+   absolute path or the URL the slice's lead named, or the sentence that the slice named no file or
+   that the link's path is not there yet.
 
    When `waiting_later` is non-empty, one line after them names the gates not ready yet, each
    with what it waits for: `Later: <title> (waits for <waits_for>), <title> (waits for <waits_for>)`.
@@ -282,11 +297,18 @@ reply `go` re-enters §9 step 1 (for `<KEY> in .env` gates, which auto-tick).
 `/roadmap:run tick <gate>...` in a fresh session does the same. A reply that starts with
 `cut <id>` follows §6.1, here and as `/roadmap:run cut <id> ...` in a fresh session.
 
+**An answer for a live agent.** Whenever the user's answer, approval or instruction is meant for a live agent, first
+write it to `<runfiles>/answers-<name>.md` (`<name>` is the agent's name: `lead-<id>` for a lead), and only then send it
+with `SendMessage`. Write that file with the Write tool, never through a shell line: read it first when it is there,
+then write it whole with the answer added as a new last line, `<YYYY-MM-DD HH:MM> <the answer>`, since the Write
+tool replaces the file. Never put a secret value in it. A lead reads that file before it reports `blocked`, and a
+relaunched lead finds it there.
+
 A go the user gave in plain words for this run (`rules.md`, "The standing go"; tune's, carried into the
 run, included) is written at once with `STATE go spoken`, so a compaction keeps it:
 `standing_go.spoken` in `status` is true while it holds for this session. It ends where the run's
 command ends, not where a turn ends: when `standing_go.spoken` is true, run
-`STATE go spoken --end` beside §14 step 3's `board stop`, and before §1 or §2 ends the turn
+`STATE go spoken --end` at §14 step 3, and before §1 or §2 ends the turn
 on an approval line for the next `/roadmap:run`. At the quiescence it still holds: the run goes on in
 this session when the user answers. The stop of a second watcher writes nothing for it: the line is
 this process's alone and ends with this session. It is not the go of `/roadmap:go` and never turns it on.

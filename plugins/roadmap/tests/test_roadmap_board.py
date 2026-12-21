@@ -10,6 +10,7 @@ import signal
 import socket
 import subprocess
 import sys
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError
@@ -326,6 +327,44 @@ def test_gate_card_blocks_union_with_handoff_blocks() -> None:
     assert bd.gate_card({**gate, "ticked": "yes", "open": False}, by_id, "") is None
 
 
+def test_a_release_check_is_never_ticked_by_hand() -> None:
+    """A `release` check's card says `/roadmap:done` asks about it, at every status; any other task keeps its tick
+    line until the roadmap is closed, and then has none."""
+    gate = {"id": "look", "title": "Look", "owner": "user", "kind": "release", "blocks": "", "done-when": "it looks",
+            "ticked": "", "ready-when": "status:merged", "state": "ready", "open": True}
+    for status in ("running", "merged", "released"):
+        card = bd.gate_card(gate, {}, "", "/r/x.you.md", status, "demo")
+        assert card is not None and card["line"] == "", status
+        assert card["note"] == card["detail"] == bd.GATE_RELEASE_NOTE == "`/roadmap:done` asks about it.", status
+    task = {**gate, "kind": "advisory", "ready-when": ""}
+    card = bd.gate_card(task, {}, "", "/r/x.you.md", "merged", "demo")
+    assert card is not None and card["line"] == "/roadmap:status tick look" and card["you_path"] == "/r/x.you.md"
+    closed = bd.gate_card(task, {}, "", "", "released", "demo")
+    assert closed is not None and (closed["line"], closed["note"], closed["detail"]) == ("", "", "")
+    assert "you_path" not in closed
+
+
+def test_a_closed_roadmap_names_no_look_at_path_under_home() -> None:
+    """At `released` a look-at path under home is left out of the card (the close may remove home); a URL, a
+    sentence, or a path elsewhere stays. Before the release every look-at stays."""
+    home = "C:/w/shop" if sys.platform == "win32" else "/w/shop"
+    gate = {"id": "look", "title": "Look", "owner": "user", "kind": "advisory", "blocks": "", "done-when": "x",
+            "ticked": "", "ready-when": "", "state": "ready", "open": True}
+    under = [home + "/out/report.html", home, home.upper() + "/out/a.png" if sys.platform == "win32" else home + "/a"]
+    if sys.platform == "win32":
+        under.append(home.replace("/", "\\") + "\\out\\b.png")
+    stays = ["https://dev.example.test/", "the link names " + home + "/x, which is not there yet; ask in the run's session.",
+             home + "-other/x.png", "/elsewhere/x.png"]
+    for value in under:
+        card = bd.gate_card({**gate, "look_at": value}, {}, "", "", "released", "demo", home)
+        assert card is not None and "look_at" not in card, value
+        before = bd.gate_card({**gate, "look_at": value}, {}, "", "", "merged", "demo", home)
+        assert before is not None and before["look_at"] == value, value
+    for value in stays:
+        card = bd.gate_card({**gate, "look_at": value}, {}, "", "", "released", "demo", home)
+        assert card is not None and card["look_at"] == value, value
+
+
 def test_ticked_gate_is_hidden(tmp_path: Path) -> None:
     state = board_state(tmp_path)
     status = fake_status(state, EVERY)
@@ -411,6 +450,10 @@ def test_banner_when_all_merged(tmp_path: Path) -> None:
     assert "8 slices merged." in banner and "Release gate: rel — views match the PNGs." in banner
     assert banner.endswith("Next: /roadmap:done")
     assert bd.roadmap_view(state, fake_status(state, EVERY))["banner"] == ""
+    # a closed roadmap, or a task that holds the close: the line names no command
+    for top in ({"status": "released"}, {"status": "merged", "close_holds": ["env"]}):
+        quiet = bd.roadmap_view(state, {**status, **top})["banner"]
+        assert quiet.startswith("Roadmap demo is on ") and "Next:" not in quiet, top
 
 
 def test_slice_card_carries_repo() -> None:
@@ -617,18 +660,62 @@ def fixture_repo(tmp_path: Path) -> Path:
     return state.path
 
 
+@needs_git
+def test_an_after_release_task_waits_on_the_board_until_the_close(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """From a real status payload: an advisory gate with `ready-when` status:released sits in Planning and waits
+    for "the release" at every status before `released`, is not "yours now" and adds nothing to the attention
+    count; at `released` it is ready."""
+    monkeypatch.setenv("ROADMAP_NO_GH", "1")
+    monkeypatch.setenv("ROADMAP_NO_FETCH", "1")
+    path = fixture_repo(tmp_path)
+    home = path.parents[2]
+    state = rs.load_state(home, "demo")
+    state.gates.append(rs._blank_gate(id="ship", title="Ship the job", **{"done-when": "it runs nightly",
+                                                                            "ready-when": "status:released"}))
+    rs.save_state(state)
+    for status in ("running", "merged", "tuning", "released"):
+        state = rs.load_state(home, "demo")
+        state.header["status"] = status
+        rs.save_state(state)
+        payload = rs.gather_status(home, None, None, use_gh=False)
+        view = bd.roadmap_view(state, payload)
+        column, card = _gate(view, "ship")
+        if status == "released":
+            assert (column, card["state"], card["waits_for"]) == ("building", "ready", ""), status
+            assert view["gates_ready"] and "ship" in view["gates_ready"]
+        else:
+            assert (column, card["state"], card["waits_for"]) == ("planning", "waiting", "the release"), status
+            assert "ship" not in view["gates_ready"], status
+        assert card["ready_when"] == "status:released" and card["gate_kind"] == "advisory"
+        # no tick line: done after the release; on the closed roadmap it stands in TODOS.md, its task file is gone
+        section = "Roadmap demo: follow-up"
+        assert card["line"] == "", status
+        if status == "released":
+            assert (card["note"], card["detail"]) == (
+                bd.GATE_TODOS_NOTE, rs.MESSAGE_3_ALREADY[0].format(section=section)), status
+            assert card["note"] == "in TODOS.md" and "you_path" not in card
+        else:
+            assert (card["note"], card["detail"]) == (bd.GATE_AFTER_NOTE, bd.GATE_AFTER_DETAIL.format(section=section))
+            assert card["you_path"].endswith("/docs/roadmap/demo.you.md"), status
+        # env alone; at merged the open advisory `rel` holds the close too (`close_holds`), so it needs attention
+        assert view["attention"] == payload["attention"] and payload["attention"]["gates"] == (
+            2 if status == "merged" else 1), status
+
+
 def _stop_signal() -> int:
     return signal.CTRL_BREAK_EVENT if sys.platform == "win32" else signal.SIGTERM
 
 
-def start_board(state_path: Path, *args: str) -> tuple[subprocess.Popen[str], dict[str, Any]]:
-    """Launch the board the way a user would, read its one startup line (20 s guard)."""
+def start_board(
+    state_path: Path, *args: str, env: dict[str, str] | None = None,
+) -> tuple[subprocess.Popen[str], dict[str, Any]]:
+    """Launch the board the way a user would, read its one startup line (20 s guard). `env`: more variables."""
     options: dict[str, Any] = {}
     if sys.platform == "win32":
         options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     proc = subprocess.Popen(
         [sys.executable, str(BOARD), "--state", str(state_path), *args], stdout=subprocess.PIPE,
-        encoding="utf-8", env={**os.environ, "ROADMAP_NO_GH": "1"}, **options,
+        encoding="utf-8", env={**os.environ, "ROADMAP_NO_GH": "1", **(env or {})}, **options,
     )
     assert proc.stdout is not None
     try:
@@ -784,6 +871,7 @@ def test_stop_handlers_are_set_before_the_startup_line(monkeypatch: pytest.Monke
 
     class FakePoller:
         payload: dict[str, Any] = {"roadmaps": [{"slug": "demo"}]}
+        frozen_at = None
 
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             pass
@@ -796,6 +884,7 @@ def test_stop_handlers_are_set_before_the_startup_line(monkeypatch: pytest.Monke
 
     class FakeServer:
         server_address = ("127.0.0.1", 5399)
+        tabs = bd.TabWatch()
 
         def serve_forever(self) -> None:
             pass
@@ -873,6 +962,118 @@ def test_board_js_survives_a_malformed_hash() -> None:
         assert "catch" in js[at:at + 200], "a malformed #%E0 must not throw at load"
 
 
+def test_the_page_holds_no_tag_that_would_end_its_inline_copy() -> None:
+    """A saved copy carries board.js inside a script element and board.css inside a style element: neither may
+    hold the text that ends its element or starts a comment that would hide the end."""
+    js = (BOARD_DIR / "board.js").read_text(encoding="utf-8")
+    css = (BOARD_DIR / "board.css").read_text(encoding="utf-8")
+    assert not re.search(r"<(?:/?script|!--)", js, re.I)
+    assert not re.search(r"</style", css, re.I) and "url(" not in css and "@import" not in css
+
+
+def test_a_copy_asks_the_board_for_nothing() -> None:
+    """The copy's branch at the start applies its own data and writes the footer line; the event stream, the polls
+    and the "stopped updating" clock run only on the live page. The Save button is never put in a copy."""
+    js = (BOARD_DIR / "board.js").read_text(encoding="utf-8")
+    start = js.index("  if (copyData) {\n")
+    copy_branch = js[start:js.index("  } else {", start)]
+    live_branch = js[js.index("  } else {", start):]
+    for call in ("connect(", "fetch(", "EventSource", "setInterval", "startPolling("):
+        assert call not in copy_branch, call
+    assert "connect();" in live_branch and "setInterval(renderConn" in live_branch
+    assert '"A copy saved " +' in copy_branch and '". It holds paths on this computer."' in copy_branch
+    assert "if (!copyData) strip.appendChild(saveBox(" in js
+    assert 'get("/"), get("/board.css"), get("/board.js")' in js and 'cache: "no-store"' in js
+
+
+NODE = shutil.which("node")
+needs_node = pytest.mark.skipif(
+    NODE is None, reason="node is not on PATH: the copy is built by board.js's own function, which needs a JS engine")
+# text a card title, a log line or a checklist item may hold: each must stay text in the copy
+HOSTILE = ["</script><script>alert(1)</script>", "<!--<script>", "</SCRIPT >", "a\u2028b\u2029c", "]]>",
+           "$& $' $` $$", "<b>bold</b> & co", "-->", "\\u003c"]
+COPY_RUNNER = r"""
+const fs = require("fs");
+const path = require("path");
+const [boardJs, dataFile] = process.argv.slice(2);
+const dir = path.dirname(boardJs);
+const { boardCopyHtml } = require(boardJs);
+const read = (name) => fs.readFileSync(path.join(dir, name), "utf8");
+const index = read("index.html"), css = read("board.css"), js = read("board.js");
+const data = JSON.parse(fs.readFileSync(dataFile, "utf8"));
+process.stdout.write(JSON.stringify({
+  html: boardCopyHtml(index, css, js, data),
+  refused: [boardCopyHtml(index, css + "</style>", js, data), boardCopyHtml(index, css, js + "<!--", data),
+            boardCopyHtml(index, css, js + "</script>", data), boardCopyHtml("<html></html>", css, js, data)],
+}));
+"""
+
+
+class _Tags(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.starts: list[tuple[str, dict[str, str]]] = []
+        self.scripts: list[str] = []
+        self._in_script = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, Any]]) -> None:
+        self.starts.append((tag, {k: v or "" for k, v in attrs}))
+        if tag == "script":
+            self._in_script = True
+            self.scripts.append("")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "script":
+            self._in_script = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_script:
+            self.scripts[-1] += data
+
+
+@needs_node
+def test_save_a_copy_builds_one_file_that_keeps_every_text_as_text(tmp_path: Path) -> None:
+    """Plan item 4.2, without a browser: board.js's own builder, run under Node on the files the board serves and a
+    payload whose card title, log line and checklist item hold hostile text. One file; nothing in it loads from the
+    board (no `src`, no link but the inline icon); exactly the two script elements, the data one holding no `<` at
+    all; the data parses back equal; a stylesheet or script that would break the copy is refused."""
+    state = board_state(tmp_path)
+    view = bd.roadmap_view(state, fake_status(state, EVERY))
+    card = next(c for col in view["columns"] for c in col["cards"] if c.get("id") == "bld")
+    card["title"] = card["description"] = " ".join(HOSTILE)
+    card["log"] = list(HOSTILE)
+    card["checklist"] = [{"text": text, "done": False} for text in HOSTILE]
+    view["closing_message"] = "\n".join(HOSTILE)
+    data = {"generated_at": "2026-12-19T23:41:00", "frozen": True, "roadmaps": [view], "saved": "2026-12-19 23:42"}
+    data_file = tmp_path / "data.json"
+    data_file.write_text(json.dumps(data), encoding="utf-8")
+    runner = tmp_path / "runner.js"
+    runner.write_text(COPY_RUNNER, encoding="utf-8")
+    out = subprocess.run([str(NODE), str(runner), str((BOARD_DIR / "board.js").resolve()), str(data_file)],
+                         capture_output=True, encoding="utf-8", timeout=60)
+    assert out.returncode == 0, out.stderr
+    result = json.loads(out.stdout)
+    html = result["html"]
+    assert result["refused"] == ["", "", "", ""]
+    assert html.count("<html") == 1 and html.count("</html>") == 1
+    parser = _Tags()
+    parser.feed(html)
+    parser.close()
+    scripts = [attrs for tag, attrs in parser.starts if tag == "script"]
+    assert scripts == [{"type": "application/json", "id": "board-copy"}, {}]
+    assert len(re.findall(r"<script", html, re.I)) == 2 and len(re.findall(r"</script", html, re.I)) == 2
+    assert not [attrs for _, attrs in parser.starts if "src" in attrs]
+    assert [attrs["href"] for _, attrs in parser.starts if "href" in attrs] == ["data:,"]
+    assert [tag for tag, _ in parser.starts].count("style") == 1
+    assert [attrs for tag, attrs in parser.starts if tag == "link"] == [{"rel": "icon", "href": "data:,"}]
+    raw = parser.scripts[0]
+    assert "<" not in raw and ">" not in raw and "&" not in raw and "\u2028" not in raw
+    assert json.loads(raw) == data
+    # as the board serves them: the bytes on disk, whatever their line ends
+    assert parser.scripts[1].strip() == (BOARD_DIR / "board.js").read_bytes().decode("utf-8").strip()
+    assert (BOARD_DIR / "board.css").read_bytes().decode("utf-8").strip() in html
+
+
 def test_index_has_the_mount_points_board_js_uses() -> None:
     html = (BOARD_DIR / "index.html").read_text(encoding="utf-8")
     js = (BOARD_DIR / "board.js").read_text(encoding="utf-8")
@@ -919,6 +1120,18 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
+def kill_board(url: str, slug: str, pid: int | None) -> None:
+    """Stop a board `board start` started detached, only while `url` still answers with `slug` and this `pid` (the
+    rule of `board_stop`). Never by the bare pid: a board that ended by itself (a frozen one, after its tabs) leaves
+    its pid to the next process, often another test worker's git or state tool, which would be killed instead."""
+    if pid is None or not url or not rs.board_alive(url, slug, pid=pid):
+        return
+    try:  # Windows refuses to stop a process that is already exiting; that error
+        os.kill(pid, signal.SIGTERM)  # would hide the assertion that brought us here
+    except OSError:
+        pass
+
+
 def _wait_until(check: Any, seconds: float) -> bool:
     import time
     deadline = time.monotonic() + seconds
@@ -935,6 +1148,7 @@ def test_board_start_real_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     home = fixture_repo(tmp_path).parents[2]
     state = rs.load_state(home, "demo")
     pid: int | None = None
+    url = ""
     try:
         started = rs.board_start(state, port=None)
         saved = rs.load_state(home, "demo")
@@ -954,11 +1168,7 @@ def test_board_start_real_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         after = rs.load_state(home, "demo")
         assert after.header["board-url"] == "" and after.header["board-pid"] == ""
     finally:
-        if pid is not None and pid_alive(pid):
-            try:  # Windows refuses to stop a process that is already exiting; that error
-                os.kill(pid, signal.SIGTERM)  # would hide the assertion that brought us here
-            except OSError:
-                pass
+        kill_board(url, "demo", pid)
 
 
 # --------------------------------------------------------------------------
@@ -1016,18 +1226,51 @@ def test_close_card_ends_the_merged_column_at_merged(tmp_path: Path) -> None:
     card = merged[-1]
     assert card["kind"] == "close" and card["id"] == "close" and card["column"] == "merged"
     assert card["state"] == "merged" and card["tune_round"] == 0 and card["owner"] == "you"
-    assert len(card["lines"]) == 3 and "/roadmap:done" in card["lines"][0] and "/roadmap:tune" in card["lines"][1]
-    home = state.header["home"]
+    home = Path(state.header["home"]).as_posix()
+    # message 2's Step 1 head and Step 2, in its words: the constants, never retyped; the header has no preview
     assert card["lines"] == [
-        "Satisfied: /roadmap:done (asks once before releasing dev → main, then closes)",
-        "Not satisfied: /roadmap:tune",
-        f"Look at dev first (https://dev.example.test/). Type both from {home}.",
-    ], "the home path appears once"
+        rs.MESSAGE_2_STEP_1_RESULT.format(where="the trunk `dev`"),
+        rs.MESSAGE_2_STEP_2.format(folder=home),
+        rs.MESSAGE_2_DONE.format(folder="", what=rs.MESSAGE_2_RELEASES_ONE.format(trunk="dev", main="main")),
+        rs.MESSAGE_2_TUNE.format(folder=""),
+    ]
+    payload = {**status, "main_branch": "main"}
+    assert card["lines"] == [rs.message_two_step_one(state, tmp_path, payload),
+                             *rs.message_two_choices(state, tmp_path, payload)]
+    assert card["lines"][0] == "**Step 1: review the result** on the trunk `dev`"
+    assert card["lines"][2] == ("- **It looks right:** type `/roadmap:done`. It asks once, then releases the trunk"
+                                " `dev` to `main` (this may deploy your live site).")
+    assert not any("Satisfied" in line for line in card["lines"])
+    assert card["text"] == "Waiting on you"
     assert card["preview_url"] == "https://dev.example.test/"
     assert card["you_path"] == "/r/docs/roadmap/demo.you.md"
     assert view["status"] == "merged · waiting on you"
     gates = [c for c in merged if c["kind"] == "gate"]
     assert gates and all(g["you_path"] == "/r/docs/roadmap/demo.you.md" for g in gates)
+    # a task that holds the close: message 1's count and that it comes before the review, nothing else
+    held = _close(bd.roadmap_view(state, {**status, "close_holds": ["env", "rel"]}))
+    assert held is not None and held["lines"] == [rs.MESSAGE_1_HOLD.format(tasks=rs.MESSAGE_1_TASKS[1].format(n=2))]
+    assert held["lines"] == ["2 manual tasks need you before you can review it."]
+    one = _close(bd.roadmap_view(state, {**status, "close_holds": ["env"]}))
+    assert one is not None and one["lines"] == ["1 manual task needs you before you can review it."]
+
+
+def test_close_card_names_no_release_for_a_repository_whose_slices_were_all_parked(tmp_path: Path) -> None:
+    """At `merged` with no hold, a second repository whose only slice was parked received no merge: the Close card
+    (through `_close_choices` and the status payload, whose slices carry `repo` as `gather_status` writes it) names
+    one release, this repository's, never "both repositories". A merge there makes it two."""
+    state = board_state(tmp_path)
+    state.header["status"] = "merged"
+    state.repos.append({**{col: "" for col in rs.REPO_COLUMNS}, "name": "api", "path": (tmp_path / "api").as_posix(),
+                        "trunk": "dev", "home": (tmp_path / "api-dev").as_posix()})
+    over = {sid: {**value, "repo": ""} for sid, value in ALL_MERGED.items()}  # `prk`, parked, names no repository
+    card = _close(bd.roadmap_view(state, fake_status(state, over, status="merged", main_branch="main")))
+    assert card is not None and card["lines"][2] == rs.MESSAGE_2_DONE.format(
+        folder="", what=rs.MESSAGE_2_RELEASES_ONE.format(trunk="dev", main="main"))
+    assert not any("both repositories" in line for line in card["lines"])
+    over["mrg"] = {"status": "merged", "repo": "api"}
+    two = _close(bd.roadmap_view(state, fake_status(state, over, status="merged", main_branch="main")))
+    assert two is not None and two["lines"][2] == rs.MESSAGE_2_DONE.format(folder="", what=rs.MESSAGE_2_RELEASES_TWO)
 
 
 def test_close_card_during_a_tune_round_reads_the_round(tmp_path: Path) -> None:
@@ -1038,6 +1281,7 @@ def test_close_card_during_a_tune_round_reads_the_round(tmp_path: Path) -> None:
     card = _close(view)
     assert card is not None and card["state"] == "tuning" and card["tune_round"] == 2, "the payload wins"
     assert card["text"] == "Tune round 2 in progress" and view["status"] == "tune round 2"
+    assert card["lines"] == [], "no choice while the round runs"
     status = fake_status(state, ALL_MERGED)
     assert bd.roadmap_view(state, status)["status"] == "tune round 1", "the header when the payload has none"
 
@@ -1046,10 +1290,14 @@ def test_close_card_at_released_reads_the_close_date(tmp_path: Path) -> None:
     state = board_state(tmp_path)
     state.header["status"] = "released"
     rs.append_log(state, "set header - status=released", now=rs.datetime(2026, 11, 7, 18, 30))
-    view = bd.roadmap_view(state, fake_status(state, ALL_MERGED))
+    view = bd.roadmap_view(state, fake_status(state, ALL_MERGED, you_path="/r/docs/roadmap/demo.you.md"))
     card = _close(view)
     assert card is not None and card["state"] == "released" and card["text"] == "Closed 2026-11-07"
-    assert view["status"] == "released"
+    assert view["status"] == "released" and card["lines"] == []
+    # the close deleted the task file: no card names it, and no task card says to tick it
+    assert "you_path" not in card and ".you.md" not in json.dumps(view)
+    gates = [c for col in view["columns"] for c in col["cards"] if c["kind"] == "gate"]
+    assert gates and all(g["line"] == "" and "you_path" not in g for g in gates)
 
 
 @pytest.mark.parametrize("text", [
@@ -1086,7 +1334,7 @@ def test_board_js_shows_description_model_tunes_codex_and_close() -> None:
                   '"p-discuss"', '"p-settled"', '"badge tune"', '"model"'):
         assert token in js, token
     assert 'startsWith("failed:")' in js, "a failed Codex review reads red"
-    assert "closeCard(card)" in js and "fillCloseDrawer(card)" in js, "a close card never takes the slice path"
+    assert "closeCard(card)" in js and "fillCloseDrawer(card, view)" in js, "a close card never takes the slice path"
 
 
 def test_css_styles_intake_pills_tune_badge_and_close() -> None:
@@ -1130,47 +1378,63 @@ def test_cross_column_lines_attach_at_facing_edges() -> None:
     assert "(sx + ex) / 2" in body, "across columns the curve bends midway between the facing edges"
 
 
-def test_close_lines_when_the_trunk_is_main_and_no_preview() -> None:
-    card = bd.close_card({"status": "merged", "trunk": "main", "home": "/r/app"})
-    assert card is not None
-    assert card["lines"] == [
-        "Satisfied: /roadmap:done (closes; main already holds the work)",
-        "Not satisfied: /roadmap:tune",
-        "Look at main first. Type both from /r/app.",
+def _merged_view(tmp_path: Path, **top: Any) -> tuple[rs.State, dict[str, Any]]:
+    state = board_state(tmp_path)
+    state.header["status"] = "merged"
+    return state, bd.roadmap_view(state, fake_status(state, ALL_MERGED, status="merged", **top))
+
+
+def test_close_lines_when_the_trunk_is_main_and_no_preview(tmp_path: Path) -> None:
+    state, view = _merged_view(tmp_path, trunk="main", main_branch="main")
+    card = _close(view)
+    home = Path(state.header["home"]).as_posix()
+    assert card is not None and card["lines"] == [
+        rs.MESSAGE_2_STEP_1_RESULT.format(where="`main`"),
+        rs.MESSAGE_2_STEP_2.format(folder=home),
+        rs.MESSAGE_2_DONE.format(folder="", what=rs.MESSAGE_2_CLOSES),
+        rs.MESSAGE_2_TUNE.format(folder=""),
     ]
+    assert card["lines"][2] == "- **It looks right:** type `/roadmap:done`. It closes the roadmap; the work is already on main."
 
 
 def test_close_lines_send_done_to_the_main_checkout_when_intake_made_home(tmp_path: Path) -> None:
-    card = bd.close_card({"status": "merged", "trunk": "dev", "main": "main", "home": "/w/app-dev",
-                          "home_created": True, "main_checkout": "/r/app"})
-    assert card is not None and "/roadmap:done" in card["lines"][0]
-    assert card["lines"][2] == (
-        "Look at dev first. Type /roadmap:done from the main checkout, /r/app; /roadmap:tune from home (/w/app-dev)."
-    )
     state = board_state(tmp_path)
     state.header["status"] = "merged"
-    view = bd.roadmap_view(state, fake_status(state, ALL_MERGED, status="merged", home="/w/app-dev",
-                                              home_created=True, main_checkout="/r/app"))
-    assert _close(view)["lines"][2].endswith("main checkout, /r/app; /roadmap:tune from home (/w/app-dev).")
-    plain = bd.close_card({"status": "merged", "trunk": "dev", "home": "/r/app", "home_created": False,
-                           "main_checkout": "/r/app"})
-    assert plain is not None and plain["lines"][2] == "Look at dev first. Type both from /r/app."
+    state.header["home-created"] = "yes"
+    state.header["preview-url"] = "https://dev.example.test/"
+    home = Path(state.header["home"]).as_posix()
+    view = bd.roadmap_view(state, fake_status(state, ALL_MERGED, status="merged", main_checkout="/r/app"))
+    card = _close(view)
+    assert card is not None and card["lines"] == [
+        rs.MESSAGE_2_STEP_1,
+        rs.MESSAGE_2_STEP_2_EACH,
+        rs.MESSAGE_2_DONE.format(folder=rs.MESSAGE_2_IN.format(folder="/r/app"),
+                                 what=rs.MESSAGE_2_RELEASES_ONE.format(trunk="dev", main="main")),
+        rs.MESSAGE_2_TUNE.format(folder=rs.MESSAGE_2_IN.format(folder=home)),
+    ]
+    assert card["lines"][0] == "**Step 1: review the preview**"
+    assert card["lines"][2].startswith("- **It looks right:** in `/r/app`, type `/roadmap:done`.")
+    state.header["home-created"] = ""
+    plain = _close(bd.roadmap_view(state, fake_status(state, ALL_MERGED, status="merged", main_checkout="/r/app")))
+    assert plain is not None and plain["lines"][1] == rs.MESSAGE_2_STEP_2.format(folder=home)
 
 
-def test_close_lines_name_the_detected_main() -> None:
-    card = bd.close_card({"status": "merged", "trunk": "dev", "main": "master", "home": "/r/app"})
-    assert card is not None and "/roadmap:done" in card["lines"][0]
-    assert card["lines"][0] == "Satisfied: /roadmap:done (asks once before releasing dev → master, then closes)"
-    same = bd.close_card({"status": "merged", "trunk": "master", "main": "master", "home": "/r/app"})
-    assert same is not None and same["lines"][0] == "Satisfied: /roadmap:done (closes; master already holds the work)"
+def test_close_lines_name_the_detected_main(tmp_path: Path) -> None:
+    _, view = _merged_view(tmp_path, main_branch="master")
+    card = _close(view)
+    assert card is not None and card["lines"][2] == rs.MESSAGE_2_DONE.format(
+        folder="", what=rs.MESSAGE_2_RELEASES_ONE.format(trunk="dev", main="master"))
+    _, same_view = _merged_view(tmp_path / "same", trunk="master", main_branch="master")
+    same = _close(same_view)
+    assert same is not None and same["lines"][2] == rs.MESSAGE_2_DONE.format(folder="", what=rs.MESSAGE_2_CLOSES)
 
 
 def test_roadmap_view_passes_the_status_main_branch_to_the_close_card(tmp_path: Path) -> None:
-    state = board_state(tmp_path)
-    state.header["status"] = "merged"
-    view = bd.roadmap_view(state, fake_status(state, ALL_MERGED, status="merged", main_branch="trunk-main"))
+    _, view = _merged_view(tmp_path, main_branch="trunk-main")
     card = _close(view)
-    assert card is not None and card["lines"][0].endswith("dev → trunk-main, then closes)")
+    assert card is not None and card["lines"][2].endswith("to `trunk-main` (this may deploy your live site).")
+    _, bare = _merged_view(tmp_path / "bare", trunk="")
+    assert _close(bare) is not None and _close(bare)["lines"] == [], "no trunk in the payload: no choice is guessed"
 
 
 def test_strip_accent_outranks_the_strip_value_colour() -> None:
@@ -1625,13 +1889,13 @@ def test_board_start_replaces_an_old_build_and_a_parallel_start_reuses_the_new_o
     shutil.copytree(BOARD.parent, old_scripts, ignore=shutil.ignore_patterns("__pycache__"))
     old_js = old_scripts / "board" / "board.js"
     old_js.write_bytes(old_js.read_bytes() + b"\n// the build before the update\n")
-    pids: list[int] = []
+    boards: list[tuple[str, int]] = []  # (url, pid) of every board started here
     try:
         monkeypatch.setattr(rs, "BOARD_SCRIPT", old_scripts / "roadmap_board.py")
         old_build = rs.board_build()
         first = rs.board_start(rs.load_state(home, "demo"), port=None)
         old_pid = int(first["pid"])
-        pids.append(old_pid)
+        boards.append((first["url"], old_pid))
         saved = rs.load_state(home, "demo")
         assert first["reused"] is False and rs.board_build_of(saved.header["board-url"], "demo") == old_build
         assert rs.board_start(rs.load_state(home, "demo"), port=None)["reused"] is True, "the same build is reused"
@@ -1654,7 +1918,7 @@ def test_board_start_replaces_an_old_build_and_a_parallel_start_reuses_the_new_o
             thread.join(timeout=120)
         assert not errors, errors
         assert len(results) == 2
-        pids.extend(int(r["pid"]) for r in results)
+        boards.extend((r["url"], int(r["pid"])) for r in results)
         replaced = [r for r in results if r["reused"] is False]
         reused = [r for r in results if r["reused"] is True]
         assert len(replaced) == 1 and len(reused) == 1, results
@@ -1670,12 +1934,8 @@ def test_board_start_replaces_an_old_build_and_a_parallel_start_reuses_the_new_o
         rs.board_stop(after)
         assert _wait_until(lambda: not pid_alive(int(replaced[0]["pid"])), 15)
     finally:
-        for pid in pids:
-            if pid_alive(pid):
-                try:  # Windows refuses to stop a process that is already exiting; that error
-                    os.kill(pid, signal.SIGTERM)  # would hide the assertion that brought us here
-                except OSError:
-                    pass
+        for url, pid in boards:
+            kill_board(url, "demo", pid)
 
 
 def test_board_start_waits_for_the_board_lock_then_gives_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1893,6 +2153,8 @@ def test_board_build_of_reads_unknown_from_a_timeout_and_nothing_from_an_old_boa
         assert rs.board_build_of(base + "/new/", "demo") == "abc"
         assert rs.board_build_of(base + "/old/", "demo") == "", "answers with the slug and names no build: definite"
         assert rs.board_build_of(base + "/junk/", "demo") is None and rs.board_build_of(base + "/gone/", "demo") is None
+        # the check path first; an old board answers it 404 and is read from `api/state`, as before
+        assert rs.board_alive(base + "/old/", "demo") is True and rs.board_alive(base + "/gone/", "demo") is False
         assert rs.board_build_of(base + "/new/", "another-slug") is None
     finally:
         server.shutdown()
@@ -1925,3 +2187,360 @@ def test_a_board_that_names_no_build_is_replaced_through_the_safe_stop(
     assert kills == [(4242, signal.SIGTERM)]
     saved = rs.load_state(tmp_path, "demo")
     assert saved.header["board-url"] == "http://127.0.0.1:5388/" and saved.header["board-pid"] == "777"
+
+
+# --------------------------------------------------------------------------
+# the board stays up: it runs from the data folder, takes `board freeze`, and counts its tabs
+# --------------------------------------------------------------------------
+
+STATE_SCRIPT = BOARD.parent / "roadmap_state.py"
+CHECKLIST = "# mrg\n\n- [x] Write the parser\n- [ ] Wire the page\n"
+# the tabs' durations for a board process the tests start: a tab counts 0.5 s after the page's request,
+# the board lingers 1 s after its last tab, and gives up 2 s after a freeze no tab saw
+SHORT_TABS = {"ROADMAP_BOARD_TAB_S": "0.5", "ROADMAP_BOARD_LINGER_S": "1", "ROADMAP_BOARD_IDLE_S": "2"}
+
+
+def _api(url: str, path: str) -> dict[str, Any]:
+    return json.loads(urlopen(url + path, timeout=10).read())
+
+
+def _walk(node: Any) -> Any:
+    """Every (key, value) pair of a JSON value, at any depth; a list item's key is ""."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            yield key, value
+            yield from _walk(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield "", value
+            yield from _walk(value)
+
+
+def _released(home: Path) -> rs.State:
+    state = rs.load_state(home, "demo")
+    state.header["status"] = "released"
+    rs.save_state(state)
+    return state
+
+
+def _freeze_cli(home: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([sys.executable, str(STATE_SCRIPT), "board", "freeze"], cwd=home, capture_output=True,
+                          encoding="utf-8", timeout=120, env={**os.environ, "ROADMAP_NO_GH": "1"})
+
+
+def worktree_home(tmp_path: Path) -> tuple[Path, Path]:
+    """A main checkout `repo` (on main, with a bare origin) and home, a `git worktree` of it on the trunk `dev`,
+    holding the roadmap `demo` at merged with one slice `mrg`: built in a worktree that is gone now and merged into
+    dev with its checklist `tasks/roadmap/mrg.md`. All committed and pushed. Returns (repo, home)."""
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "clone", "-q", str(origin), str(repo)], check=True, capture_output=True)
+    for key, value in (("user.email", "t@example.com"), ("user.name", "t"), ("roadmap.trunk", "dev")):
+        git(repo, "config", key, value)
+    git(repo, "checkout", "-q", "-b", "main")
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    git(repo, "add", "README.md")
+    git(repo, "commit", "-q", "-m", "init")
+    git(repo, "push", "-q", "-u", "origin", "main")
+    home = tmp_path / "home"
+    git(repo, "worktree", "add", "-b", "dev", str(home))
+    base = git(home, "rev-parse", "HEAD")
+    slice_wt = tmp_path / "wt-mrg"
+    git(repo, "worktree", "add", "-b", "feature/mrg", str(slice_wt), "dev")
+    (slice_wt / "tasks" / "roadmap").mkdir(parents=True)
+    (slice_wt / "tasks" / "roadmap" / "mrg.md").write_text(CHECKLIST, encoding="utf-8")
+    git(slice_wt, "add", ".")
+    git(slice_wt, "commit", "-q", "-m", "Build mrg")
+    git(home, "merge", "-q", "--no-ff", "-m", "Merge mrg", "feature/mrg")
+    git(repo, "worktree", "remove", str(slice_wt))
+    state = rs.init_state("demo", home, {"concurrency": 1, "gates": [],
+                                         "slices": [{"id": "mrg", "title": "Merged", "size": "S"}]})
+    state.path = home / rs.STATE_DIR / "demo.md"
+    state.slices[0].update({"worktree": slice_wt.resolve().as_posix(), "branch": "feature/mrg", "base-sha": base})
+    state.header["status"] = "merged"
+    rs.save_state(state)
+    git(home, "add", ".")
+    git(home, "commit", "-q", "-m", "Update roadmap demo")
+    git(home, "push", "-q", "-u", "origin", "dev")
+    return repo, home
+
+
+@needs_git
+def test_board_start_runs_the_board_in_the_data_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The server's own working folder is the board folder of the data folder, never home; it is told home."""
+    monkeypatch.setenv("ROADMAP_NO_GH", "1")
+    home = fixture_repo(tmp_path).parents[2]
+    pid: int | None = None
+    url = ""
+    try:
+        started = rs.board_start(rs.load_state(home, "demo"), None)
+        pid, url = started["pid"], started["url"]
+        alive = _api(started["url"], "api/alive")
+        cwd = Path(alive["cwd"]).resolve()
+        assert alive["pid"] == pid and alive["slugs"] == ["demo"] and alive["frozen"] is False
+        assert cwd == rs.board_dir().resolve() == (Path(os.environ["ROADMAP_DATA_DIR"]) / "board").resolve()
+        assert home.resolve() not in (cwd, *cwd.parents)
+    finally:
+        kill_board(url, "demo", pid)
+
+
+@needs_git
+def test_home_is_removed_while_the_frozen_board_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Plan item 4.1's check, on every system (on Windows a board whose working folder is home makes the removal
+    fail): the board started by `board start`, the roadmap released, `board freeze`, then home removed with `git
+    worktree remove` (no --force) while the board runs. After it `/api/state` reads the frozen view: released,
+    message 3's words, the merged slice's checklist read from home once its worktree was gone, and no error."""
+    monkeypatch.setenv("ROADMAP_NO_GH", "1")
+    monkeypatch.setenv("ROADMAP_NO_FETCH", "1")
+    repo, home = worktree_home(tmp_path)
+    state = rs.load_state(home, "demo")
+    state.gates.append(rs._blank_gate(id="ship", title="Ship the job", **{"done-when": "it runs nightly",
+                                                                            "ready-when": "status:released"}))
+    state.gates.append(rs._blank_gate(id="keys", title="Rotate the keys", **{"done-when": "new keys in use"}))
+    rs.save_state(state)
+    pid: int | None = None
+    url = ""
+    try:
+        started = rs.board_start(rs.load_state(home, "demo"), None)
+        pid, url = started["pid"], started["url"]
+        _released(home)
+        expected = rs.next_block(rs.load_state(home, "demo"), home, rs.gather_status(home, "demo", None, use_gh=False))
+        assert rs.MESSAGE_3_DASHBOARD.format(url=url) in expected
+        out = _freeze_cli(home)
+        assert out.returncode == 0, out.stdout + out.stderr
+        answer = json.loads(out.stdout)
+        target = rs.board_frozen_file(rs.board_dir(), "demo")
+        assert answer["frozen"] is True and answer["url"] == url and Path(answer["file"]).resolve() == target.resolve()
+        git(home, "add", "-A")
+        git(home, "commit", "-q", "-m", "Close roadmap demo")
+        removed = subprocess.run(["git", "worktree", "remove", str(home)], cwd=repo, capture_output=True,
+                                 encoding="utf-8", timeout=60)
+        assert removed.returncode == 0, removed.stderr
+        assert not home.exists()
+        first = _api(url, "api/state")
+        # one more poll tick after the removal: it reads nothing in home either
+        assert _wait_until(lambda: _api(url, "api/state")["checked"] > first["checked"], 15)
+        body = _api(url, "api/state")
+        view = body["roadmaps"][0]
+        assert body["frozen"] is True and view["frozen"] is True and view["status"] == "released"
+        assert view["closing_message"] == expected and view["error"] == ""
+        card = next(c for col in view["columns"] for c in col["cards"] if c.get("id") == "mrg")
+        assert card["status"] == "merged"
+        assert card["checklist"] == [{"text": "Write the parser", "done": True}, {"text": "Wire the page", "done": False}]
+        assert card["tasks"] == {"done": 1, "total": 2}
+        assert json.loads(target.read_text(encoding="utf-8"))["roadmaps"][0] == view
+        # plan item 4.3: the frozen view names no file the close deleted, anywhere in the payload
+        pairs = list(_walk(body))
+        assert pairs and not [key for key, _ in pairs if key == "you_path"]
+        assert not [value for _, value in pairs if isinstance(value, str) and ".you.md" in value]
+        gates = {c["id"]: c for col in view["columns"] for c in col["cards"] if c["kind"] == "gate"}
+        assert (gates["ship"]["line"], gates["ship"]["note"]) == ("", "in TODOS.md")
+        assert gates["ship"]["detail"] == 'It is already in `TODOS.md`, under "Roadmap demo: follow-up".'
+        assert (gates["keys"]["line"], gates["keys"]["note"]) == ("", ""), "no tick line on a closed roadmap"
+        close = _close(view)
+        assert close is not None and close["lines"] == [] and close["text"].startswith("Closed")
+        assert view["banner"].startswith("Roadmap demo is on ") and "Next:" not in view["banner"]
+    finally:
+        kill_board(url, "demo", pid)
+
+
+@needs_git
+def test_freeze_is_refused_before_the_release_and_a_second_freeze_changes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The board refuses to freeze a roadmap whose state file does not read released (a stray request cannot stop
+    its polling). The freeze clears the header's board keys and logs it in one save; a second freeze answers the
+    same and changes nothing; `board stop` then signals nothing."""
+    monkeypatch.setenv("ROADMAP_NO_GH", "1")
+    home = fixture_repo(tmp_path).parents[2]
+    with socket.socket() as probe:  # outside the boards' range: no parallel test's board takes it after this one
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    pid: int | None = None
+    url = ""
+    try:
+        started = rs.board_start(rs.load_state(home, "demo"), port)
+        pid, url = started["pid"], started["url"]
+        refused = rs.board_freeze(rs.load_state(home, "demo"))
+        assert refused["frozen"] is False and "not released" in refused["why"], refused
+        assert rs.board_freeze_request(url, "demo")["frozen"] is False, "a stray request is refused the same"
+        assert "shows no roadmap other" in rs.board_freeze_request(url, "other")["why"]
+        saved = rs.load_state(home, "demo")
+        assert saved.header["board-url"] == url and "board frozen" not in saved.sections["Log"]
+        assert _api(url, "api/alive")["frozen"] is False
+        _released(home)
+        done = rs.board_freeze(rs.load_state(home, "demo"))
+        assert done["frozen"] is True and done["url"] == url, done
+        after = rs.load_state(home, "demo")
+        assert after.header["board-url"] == "" and after.header["board-pid"] == ""
+        assert after.sections["Log"].rstrip().endswith(f"board frozen {url}")
+        assert after.header["status"] == "released"
+        text = after.path.read_bytes()
+        assert rs.board_freeze(after) == done and after.path.read_bytes() == text, "a second freeze changes nothing"
+        assert _api(url, "api/alive")["frozen"] is True
+        kills: list[tuple[int, int]] = []
+        with monkeypatch.context() as patch:
+            patch.setattr(rs.os, "kill", lambda p, sig: kills.append((p, sig)))
+            assert rs.board_stop(rs.load_state(home, "demo")) == {"stopped": False}
+        assert kills == [] and rs.board_alive(url, "demo") is True
+        # message 3 after the freeze (a resumed close, a later `kickoff next`) names the frozen board while it runs
+        dashboard = rs.MESSAGE_3_DASHBOARD.format(url=url)
+
+        def message_three() -> str:
+            return rs.next_block(rs.load_state(home, "demo"), home, rs.gather_status(home, "demo", None, use_gh=False))
+
+        assert dashboard in message_three() and rs.board_frozen_alive(url, "demo") is True
+        kill_board(url, "demo", pid)
+        pid = None  # never signalled again: Windows reuses a pid at once, and another test's git may hold it
+        assert _wait_until(lambda: not rs.board_alive(url, "demo", timeout=0.5), 15)
+        assert dashboard not in message_three(), "a board that is gone is never named"
+    finally:
+        kill_board(url, "demo", pid)
+
+
+@needs_git
+def test_a_freeze_without_an_answering_board_lets_the_close_go_on(tmp_path: Path) -> None:
+    """A recorded board that is gone, or no board at all: `{"frozen": false, "why"}`, exit code 0, the state file
+    untouched."""
+    path = fixture_repo(tmp_path)
+    home = path.parents[2]
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    state = _released(home)
+    state.header["board-url"] = f"http://127.0.0.1:{port}/"
+    state.header["board-pid"] = "4242"
+    rs.save_state(state)
+    for why in ("does not answer", "no board is recorded"):
+        before = path.read_bytes()
+        out = _freeze_cli(home)
+        assert out.returncode == 0, out.stdout + out.stderr
+        answer = json.loads(out.stdout)
+        assert answer["frozen"] is False and why in answer["why"], answer
+        assert path.read_bytes() == before
+        state = rs.load_state(home, "demo")
+        state.header["board-url"] = state.header["board-pid"] = ""
+        rs.save_state(state)
+
+
+def _open_stream(url: str) -> Any:
+    stream = urlopen(url + "api/events", timeout=10)
+    assert stream.readline().decode("utf-8").strip() == "event: state"
+    return stream
+
+
+@needs_git
+def test_after_the_freeze_the_board_ends_with_its_last_tab(tmp_path: Path) -> None:
+    """With short durations: an open stream keeps the frozen board past the no-tab time; a refresh (closed, then
+    opened again within the linger) keeps it; closing it for good ends the process, exit code 0."""
+    import time
+    path = fixture_repo(tmp_path)
+    _released(path.parents[2])
+    # a linger well above the refresh's gap, and the gap above STREAM_CHECK_S: the server sees no stream at all
+    proc, line = start_board(path, env={**SHORT_TABS, "ROADMAP_BOARD_LINGER_S": "2.5"})
+    url = line["url"]
+    try:
+        stream = _open_stream(url)
+        assert rs.board_freeze_request(url, "demo")["frozen"] is True
+        time.sleep(2.5)  # past the 2 s a board with no tab waits
+        assert proc.poll() is None, "an open stream is a tab"
+        stream.close()
+        time.sleep(0.8)
+        stream = _open_stream(url)  # the refresh
+        time.sleep(2.5)  # past the linger after the first stream closed
+        assert proc.poll() is None, "a refresh keeps the board"
+        stream.close()
+        assert proc.wait(timeout=15) == 0
+    finally:
+        stop_board(proc)
+
+
+@needs_git
+def test_a_frozen_board_with_no_tab_ends_after_the_idle_time(tmp_path: Path) -> None:
+    """No tab after the freeze: the board ends after the idle time; the state tool's checks and a state request
+    the page did not mark do not keep it."""
+    import time
+    path = fixture_repo(tmp_path)
+    _released(path.parents[2])
+    proc, line = start_board(path, env=SHORT_TABS)
+    url = line["url"]
+    try:
+        assert rs.board_freeze_request(url, "demo")["frozen"] is True
+        deadline = time.monotonic() + 15
+        while proc.poll() is None and time.monotonic() < deadline:  # the checks go on until the board has gone
+            rs.board_alive(url, "demo", timeout=1.0)
+            rs.board_build_of(url, "demo", timeout=1.0)
+            try:
+                urlopen(url + "api/state", timeout=1).close()
+            except OSError:
+                pass
+            time.sleep(0.2)
+        assert proc.wait(timeout=5) == 0
+    finally:
+        stop_board(proc)
+
+
+@needs_git
+def test_before_the_freeze_a_closed_tab_never_stops_the_board(tmp_path: Path) -> None:
+    """During a run a tab closes, and the page polls: past the linger and the idle time the board still answers."""
+    import time
+    proc, line = start_board(fixture_repo(tmp_path), env=SHORT_TABS)
+    url = line["url"]
+    try:
+        _open_stream(url).close()
+        assert urlopen(url + "api/state?tab=1", timeout=10).status == 200
+        time.sleep(2.5)
+        assert proc.poll() is None and rs.board_alive(url, "demo") is True
+    finally:
+        stop_board(proc)
+
+
+def test_tab_watch_counts_streams_and_the_pages_own_requests(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`TabWatch.due` by the rules: never before the freeze; a stream or a page request within TAB_SEEN_S is a
+    tab; the linger runs from the last tab's close; with no tab at or since the freeze, the idle time."""
+    monkeypatch.setattr(bd, "TAB_SEEN_S", 30.0)
+    monkeypatch.setattr(bd, "FROZEN_LINGER_S", 120.0)
+    monkeypatch.setattr(bd, "FROZEN_IDLE_S", 1800.0)
+    tabs = bd.TabWatch()
+    assert tabs.due(10_000.0, None) is False, "never before the freeze"
+    assert tabs.due(1000.0 + 1799, 1000.0) is False and tabs.due(1000.0 + 1800, 1000.0) is True
+    tabs.stream_opened()
+    assert tabs.due(9_999.0, 1000.0) is False, "an open stream"
+    tabs.stream_closed(2000.0)
+    assert tabs.due(2119.0, 1000.0) is False and tabs.due(2120.0, 1000.0) is True
+    closed_before = bd.TabWatch()
+    closed_before.stream_opened()
+    closed_before.stream_closed(900.0)
+    assert closed_before.due(1000.0 + 1799, 1000.0) is False, "a tab closed before the freeze: the idle time"
+    page = bd.TabWatch()
+    page.page_request(1000.0)
+    assert page.due(1029.0, 1000.0) is False, "the page asked within 30 s"
+    assert page.due(1030.0 + 119, 1000.0) is False and page.due(1030.0 + 120, 1000.0) is True
+
+
+def test_a_merged_slice_reads_its_checklist_from_home_or_keeps_the_last_one(tmp_path: Path) -> None:
+    """A merged slice whose worktree is gone reads `tasks/roadmap/<id>.md` in home, with its counts; when home does
+    not hold it either, the card keeps the poller's last view of it. Never an error for a gone worktree."""
+    state = board_state(tmp_path, home=tmp_path)
+    worktree = tmp_path / "wt-mrg"
+    (worktree / "tasks" / "roadmap").mkdir(parents=True)
+    (worktree / "tasks" / "roadmap" / "mrg.md").write_text(CHECKLIST, encoding="utf-8")
+    gone = {"mrg": {"status": "merged", "worktree": str(worktree), "tasks": {"done": 0, "total": 0}}}
+    poller = bd.Poller([state.path], tmp_path, collect=lambda st, repo, gh: fake_status(st, gone), clock=lambda: 0.0)
+
+    def card() -> dict[str, Any]:
+        view = poller.tick()["roadmaps"][0]
+        assert view["error"] == ""
+        return next(c for col in view["columns"] for c in col["cards"] if c.get("id") == "mrg")
+
+    expected = [{"text": "Write the parser", "done": True}, {"text": "Wire the page", "done": False}]
+    assert card()["checklist"] == expected, "read in the worktree while it is there"
+    shutil.rmtree(worktree)
+    kept = card()
+    assert kept["checklist"] == expected and kept["tasks"] == {"done": 1, "total": 2}, "the last view kept"
+    (tmp_path / "tasks" / "roadmap").mkdir(parents=True)
+    (tmp_path / "tasks" / "roadmap" / "mrg.md").write_text("- [x] Write the parser\n- [x] Wire the page\n",
+                                                          encoding="utf-8")
+    from_home = card()
+    assert [c["done"] for c in from_home["checklist"]] == [True, True] and from_home["tasks"] == {"done": 2, "total": 2}

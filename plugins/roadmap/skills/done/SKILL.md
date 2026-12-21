@@ -1,6 +1,6 @@
 ---
 name: done
-description: The release and the close of a roadmap, in one command, from any checkout of the repo; /roadgit:release and /roadgit:prod are not needed. At merged it prepares each trunk that is not main by /roadgit:release's own procedure (the probe, whose sync refusals it fixes itself through release-fixes or proposes with a yes, the project's checks, the trunk (<trunk>) to main PR, one wait on GitHub's checks), skips a release already made by hand, and asks one release question for every repository; nothing reads released before that go, and a no leaves the roadmap at merged. On go it merges the other repositories first, then closes the owning one - board stop, the final map, status released, the instruction file deleted, the Close roadmap <slug> commit on the trunk (<trunk>) - verifies that commit adds only docs/roadmap, waits once on its checks and merges the release PR pinned to it, so main holds the closed roadmap; then it fast-forwards the main checkout, removes home when intake created it, clears the roadmap marker, says the repo is back to its starting state, and last asks /roadgit:prod's own question to move each released repository's prod tag. Every step checks before acting, so typed again it resumes, the release merge included. When /roadmap:run died after the last merge it first finishes the orphaned tail. Triggers on /roadmap:done. User-invoked only.
+description: The release and the close of a roadmap, in one command, from any checkout of the repo; /roadgit:release and /roadgit:prod are not needed. At merged it prepares each trunk that is not main by /roadgit:release's own procedure (the probe, whose sync refusals it fixes itself through release-fixes or proposes with a yes, the project's checks, the trunk (<trunk>) to main PR, one wait on GitHub's checks), skips a release already made by hand, and asks one release question for every repository; nothing reads released before that go, and a no leaves the roadmap at merged. An open task due before the review holds it, so it prints the first closing message and stops (later <id> moves an advisory task after the release). Before the question it syncs TODOS.md and commits it with docs/roadmap; the question lists each open release check, and its go ticks them. On go it merges the other repositories first, then closes the owning one - the final map, status released, the board frozen on the final view, the instruction file deleted, the Close roadmap <slug> commit on the trunk (<trunk>) - verifies that commit adds only docs/roadmap, waits once on its checks and merges the release PR pinned to it, so main holds the closed roadmap; then it fast-forwards the main checkout, removes home when intake created it, clears the roadmap marker, prints the closing message with the tasks left for after the release, names what it kept (worktrees, a main checkout not pulled), and last asks /roadgit:prod's own question to move each released repository's prod tag. Every step checks before acting, so typed again it resumes, the release merge included. When /roadmap:run died after the last merge it first finishes the orphaned tail. Triggers on /roadmap:done. User-invoked only.
 disable-model-invocation: true
 ---
 
@@ -15,9 +15,10 @@ In the reference files, `STATE` stands for: python3 "${CLAUDE_PLUGIN_ROOT}/scrip
 The reference files are in "${CLAUDE_PLUGIN_ROOT}/references"; `references/<name>.md` below means that folder. A file you open with Read keeps its plugin paths unfilled: run each state command it shows as `STATE <subcommand>`.
 
 The user looked at the merged result and is satisfied. This command releases what the roadmap
-merged and closes the roadmap, so the repo is back where it started: the work and the closed
-state file on main, the main checkout pulled, no board running, no worktree the roadmap
-created, no marker; last, it offers to move the `prod` tag. It also finishes an orphaned tail:
+merged and closes the roadmap: the work and the closed state file on main, the main checkout
+pulled, the board frozen on the final view until its tab closes, no marker, and the tasks left
+for after the release in `TODOS.md`. It names what it leaves: a worktree it could not remove,
+a main checkout it did not pull. Last, it offers to move the `prod` tag. It also finishes an orphaned tail:
 a `/roadmap:run` that died after the last merge. It is the whole close: `/roadgit:release` and
 `/roadgit:prod` are not needed for a roadmap. Typed by hand they stay valid; §3 step 1 sees a
 release already made and skips it.
@@ -51,13 +52,14 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/roadmap_state.py" --data "${CLAUDE_PLUGIN
   commit is pushed and the release merge is not. Read the state file's Log
   (`<home>/docs/roadmap/<slug>.md`): its last
   `released <trunk> to <main> PR #<n> approved at <sha>` line names the release PR and the
-  approved sha. After the home check below, go straight to §4 step 6 with them, then the
-  steps after it. No such line (the release was made by hand and only the close commit is
+  approved sha. After the home check below, run §4 step 3 (the status is `released`, so only
+  its board and `kickoff next` parts act, each with its own check), then go to §4 step 6 with
+  them, then the steps after it. No such line (the release was made by hand and only the close commit is
   ahead of main): treat it as the next case.
 - `status` is `released` and `close_incomplete` is true: a close stopped part way. After the
   home check below, go straight to §4, without the header-status branch; each step there
   checks before it acts. When `home_ok` is false, §4 step 8 already removed home and only §4
-  step 9 is left: run it from this checkout, then the close line and §5.
+  step 9 is left: run it from this checkout, then the end of the close and §5.
 - `home_ok` is false at any other status: say `Home (<home>) is missing.` and stop.
 
 **Not from inside home.** When `home_ok` is true, read `home_created` from
@@ -125,7 +127,7 @@ The same steps as run §14, in the same order:
    when named, the process holding it. An `outside the worktree folder <root>` one is never touched:
    the user removes that folder by hand, or sets `worktree_root` back.
 3. Follow `references/tail.md` steps 1 to 8: the Success criteria checks under the red-check
-   rule, `todo tick` per merged slice, the changelog entry, the raw note, `rules retire`,
+   rule and `close facts`, `todo tick` per merged slice, the changelog entry, the raw note, `rules retire`,
    `set header status=merged` and `gates ready`, the commit, and step 8, the memory
    command: Run `memory show`. `none`: continue. `slash`: invoke that command once; if it
    errors, log `memory command failed: <why>` and continue. `shell`: run `memory run`; report
@@ -134,24 +136,59 @@ The same steps as run §14, in the same order:
    than a Bash call waits by default. A red check
    there stops the tail; the line to type
    once it is fixed is `/roadmap:done`.
-4. `roadmap_state.py board stop` and the bookkeeping commit.
-5. Print the release stop of `references/tail.md` step 9, with its close lines and its
-   `Next:` block, and end the turn. The user looks at the result first; `/roadmap:done`
-   typed again releases and closes.
+4. Print the release stop of `references/tail.md` step 9: the lines about raw notes, then the
+   `text` of `roadmap_state.py kickoff next` word for word, and end the turn. The user looks at
+   the result first; `/roadmap:done` typed again releases and closes.
 
 ## 3. Release, per repository
 
 First finish the tail steps a dying session may have skipped (the header status is still
 `merged` here, so nothing is released in this repository yet):
 - `git status --porcelain docs/roadmap/<slug>.md` prints a line: the state file is
-  uncommitted (a dying tail, or the Log lines of other repositories §3 step 6 merged before a
-  stop). Make the commit of `references/tail.md` step 7 (`Update roadmap <slug>`).
+  uncommitted (a dying tail, or the release checks §3 step 6 ticked and the Log lines of other
+  repositories it merged before a stop). Make the commit of `references/tail.md` step 7 (`Update roadmap <slug>`).
 - The Log has no `captured` line: follow `references/tail.md` step 8, which runs
   the memory command (`memory show`, as in §2 step 3) and logs `captured <result>`.
 
-An open `release`-kind gate (status payload `gates`, `open: true`) holds every release and the
-close, a trunk that is main included: stop with `Release gate: <title> — <done-when>. When it matches: /roadmap:status tick <id>, then /roadmap:done.`,
-one line per open release gate. Nothing is released or closed.
+**The hold.** The status payload's `close_holds` names the user's open tasks due before the
+review; a trunk that is main is held too. Empty: go on to `TODOS.md` below. It is not empty: run
+`cd "<home>" && python3 "${CLAUDE_PLUGIN_ROOT}/scripts/roadmap_state.py" --data "${CLAUDE_PLUGIN_DATA}" kickoff next`.
+
+- Its `message` is 1: print its `text` (message 1) word for word, with no label above it.
+- Any other `message` (it reads the merges without gh, so it can see fewer ready tasks than
+  `status`): print this line, with one `<id> (<title>)` per task of `close_holds`:
+
+  ```
+  Not releasing: these tasks come before the review: <id> (<title>), <id> (<title>). When one is done, type /roadmap:status tick <id>.
+  ```
+
+Then, in both cases, when at least one of the tasks that hold is `advisory` (its `kind` in the
+payload's `gates`), print one line that names the `advisory` ones only:
+
+```
+To do a task after the release instead, reply `later <id>`: <id> (<title>), <id> (<title>).
+```
+
+End the turn. Nothing is released or closed. A reply `later <id> [<id>...]` in the user's own message: run
+`roadmap_state.py gates later <id>` for each id, in the order given. A `slice` task cannot
+move: `gates later` refuses it with
+`gates later <id>: the gate is kind slice; only an advisory gate moves after the release: a slice gate holds slices the run builds before it`.
+Show any refusal's `error` and go on with the next id. When at least one `moved` is true, make the
+bookkeeping commit. Then run `status` again and go on from this paragraph. Any other reply:
+nothing more.
+
+An open task whose slices are all parked holds nothing, and a `release` check never holds:
+step 5 lists it.
+
+**`TODOS.md` before the question.** `roadmap_state.py todo sync`, never with `--later-from`: the
+left-over items are the tail's. It writes the follow-up section from the after-release tasks as
+they stand now; on a resume it writes nothing (`written: false`). Then, when
+`git status --porcelain docs/roadmap TODOS.md` prints a line, make one commit that carries both,
+on the trunk `<trunk>` from home (`<home>`), per `references/git-rules.md`, with `TODOS.md` left
+out of `git add` when no printed line names it (git refuses a path that does not exist):
+`cd "<home>" && git add -- docs/roadmap TODOS.md && git commit -m "Update roadmap <slug>" && python3 "${CLAUDE_PLUGIN_ROOT}/scripts/roadmap_state.py" --data "${CLAUDE_PLUGIN_DATA}" trunk push`.
+It comes before step 2's probe, so the sha the question records already holds it: after the
+approved commit the close commits nothing outside `docs/roadmap/`.
 
 The release runs per repository the roadmap merged into whose trunk is not main: this
 repository (when its trunk `<trunk>` is not `<main>`) and every Repos row
@@ -160,7 +197,8 @@ repository (when its trunk `<trunk>` is not `<main>`) and every Repos row
 time, each in its own home; step 5 then asks one question for all of them, and nothing is
 merged or marked `released` before its go. A trunk that is main gets no release: say
 `Trunk is main; the merges were the release.` When no repository is left for step 5 (every
-trunk is main, or every release was made already), go to §4: it closes without a question.
+trunk is main, or every release was made already), step 5 asks only when a `release` check is
+open; otherwise go to §4: it closes without a question.
 
 For each, follow `/roadgit:release`'s procedure
 (the roadgit plugin's `release` skill), inline here:
@@ -264,11 +302,30 @@ For each, follow `/roadgit:release`'s procedure
    This question is asked every time, however this command started (typed, or continued
    from `/roadmap:next` on a go), and no earlier approval covers it. Nothing is marked `released` yet:
    any reply other than go, yes, y, release or ok leaves the roadmap at `merged`, untouched.
+
+   A `release` check is open (status payload `gates`: `open` true, kind `release`): after the
+   question's lines, print `Go also confirms:` and one line per open check under it, indented
+   two spaces, `<title>` alone when its done-when is empty:
+
+   ```
+   Go also confirms:
+     <title> — <done-when>
+   ```
+
+   No repository left (every trunk is main, or every release was made already) and a `release`
+   check open: print this question, the same lines under it, and end the turn:
+
+   ```
+   Close roadmap <slug>? <main> already holds the work. Go also confirms:
+     <title> — <done-when>
+   ```
 6. **On go / yes / y / release / ok** in the user's own message: re-run `gitstate state`
    and `release-state` (step 2) in every repository the question listed. Every condition of
    the step 2 table still holds, `release_pr` is the
    same PR and still green, and `trunk_sha` equals the sha recorded with the question;
-   otherwise say what changed and stop, before any merge. Then each other repository, in the
+   otherwise say what changed and stop, before any merge. Then tick the release checks the
+   question listed, in one call: `roadmap_state.py tick <id> [<id>...]`. The go confirms them;
+   the closing commit (§4 step 5) carries the ticks. Then each other repository, in the
    order listed, from its home:
    `cd "<home of that repo>" && gh pr merge <n> --merge --match-head-commit <trunk_sha>`,
    then, in this home, `roadmap_state.py log "released <name> <trunk> to <main> PR #<n>"`. No
@@ -279,6 +336,9 @@ For each, follow `/roadgit:release`'s procedure
    closing commit. Its approval is the `trunk_sha` recorded with the question: carry it to §4
    step 3 as `<approved>`.
    Any other reply is a no: say `Not releasing.` and stop. Nothing is closed.
+   The `Close roadmap <slug>?` question: go / yes / y / ok in the user's own message ticks the
+   checks it listed, in the same one call, and goes to §4. Any other reply: say `Not closing.`
+   and stop.
 
 Then §4.
 
@@ -287,19 +347,23 @@ Then §4.
 In this order. Each step checks before it acts, so `/roadmap:done` typed again resumes at the
 first step not yet done. Steps 1 to 6 run from home (`cd "<home>" && ...`).
 
-1. **Board.** `board_url` (in the `locate` payload and the status payload) is set:
-   `roadmap_state.py board stop`. It signals the server only while that URL still answers
-   with this roadmap's slug and recorded pid, then clears both board header keys, so it is
-   safe when the server is already gone. `board_url` empty: skip; a call would only add a
-   Log line.
+1. **Board.** It stays up through the close; step 3 freezes it.
 2. **Final map,** while the header status is not `released` yet:
    `roadmap_state.py status --write-map`. Already `released`: skip, so a resumed close adds
    no commit.
 3. **Status.** The header status is not `released`: `roadmap_state.py set header - status=released`,
    then, when §3 step 6 approved this repository's release,
    `roadmap_state.py log "released <trunk> to <main> PR #<n> approved at <approved>"`, then
-   `roadmap_state.py log "released"`. The marker and the registry entry now read `released`;
-   nothing is cleared yet. Already `released`: skip. Then, while home (`<home>`) still
+   `roadmap_state.py log "released"`, then, for each open after-release task (status payload
+   `gates`: `open` true, kind `advisory`, `ready-when` `status:released`),
+   `roadmap_state.py log "task <id> moved to TODOS.md"`. The marker and the registry entry now read `released`;
+   nothing is cleared yet. Already `released`: skip. Then the board, with its own check, so a
+   resume runs it too: `board_url` (in the `locate` payload and the status payload) is set:
+   `roadmap_state.py board freeze`. The board writes its final view, with the closing message,
+   serves only that from then on, and stops by itself after its tab closes; both board header
+   keys are cleared. It prints `"frozen": false`: run `roadmap_state.py board stop`, which
+   stops a board that still answers and clears both board header keys. Neither stops the
+   close. `board_url` empty: skip. Then, while home (`<home>`) still
    exists, run `cd "<home>" && python3 "${CLAUDE_PLUGIN_ROOT}/scripts/roadmap_state.py" --data "${CLAUDE_PLUGIN_DATA}" kickoff next`
    once and keep its `text` for the end of the close (a resume that skipped this step runs it
    here too, when home is still there). In the same run, from home (`<home>`), `roadmap_state.py runfiles --clear`:
@@ -363,18 +427,27 @@ first step not yet done. Steps 1 to 6 run from home (`cd "<home>" && ...`).
    marker and the registry entry, and is safe when neither exists. Until this step, a close
    that stopped part way stays visible to the session-start hook and to `locate`.
 
-The roadmap is now closed. Say, filled in:
+The roadmap is now closed. Print the kept `text` of `kickoff next` (step 3), message 3, word
+for word, with no label above it. None kept (home was already gone when this close resumed):
+say `Roadmap <slug> is closed.` in its place. Then these lines, each only when it has
+something to say:
 
 ```
-Roadmap <slug> closed: released <date>, <n> slices, <r> tune rounds, <w> worktrees removed. The repo is back to its starting state.
+Removed: <w> worktrees and home (<home>).
+Kept: <path> (<reason>).
+Not pulled: <main checkout> (<why>).
+Its `TODOS.md` holds the follow-up tasks after `git pull`.
 ```
 
-`<n>` counts the merged work slices, `<r>` is the header's `tune-round`, `<w>` counts the Log's
-`removed worktree` lines plus home when step 8 removed it. Then name each kept worktree from
-the Log's `kept worktree` lines; the user decides about those.
-
-Then `Next:` and, under it, the kept `text` of `kickoff next` (step 3). None kept (home was
-already gone when this close resumed): no Next block.
+- `Removed:` `<w>` counts the Log's `removed worktree` lines (`1 worktree` for one); `and home (<home>)`
+  only when step 8 removed it. Drop what is zero or absent; nothing removed: no line.
+- `Kept:` one line per `kept worktree <path>: <reason>` Log line, each path once; the user
+  decides about those.
+- `Not pulled:` one line per main checkout step 7 left as it was, `<why>` the reason step 7
+  said (`on <branch>, not <main>`, `uncommitted changes`, or git's first error line).
+- The line about `git pull`: after the last `Not pulled:` line, when message 3 has its
+  `**Follow-up tasks**` part and the folder its `Open a clean Claude session in` line names is
+  such a checkout.
 
 Then §5. Nothing in §5 reads or writes roadmap state.
 
@@ -404,8 +477,7 @@ Record `target_full_sha` for each repository left, print `/roadgit:prod`'s own l
 Move prod: <prod_sha> → <target_sha> (<commits_since_prod> commits)?
 ```
 
-Nothing left: end the turn after the `Next:` block (or after the close line when no Next
-block was kept). The question is asked once, in the turn
+Nothing left: end the turn after the last line of the close. The question is asked once, in the turn
 that closed the roadmap; a user who does not answer types `/roadgit:prod` later.
 
 **On go / yes / y** in the user's own message, per repository asked: re-run `prod-state`; every
@@ -429,6 +501,8 @@ fails: stop and report it; run nothing after it. Any other reply is a no: say
   is asked every time too (`rules.md`), so this command never makes it. Merge this
   repository's release PR on a head whose diff from the approved sha leaves `docs/roadmap/`.
   Mark the roadmap `released` before that go.
+- Tick a `release` check before the go that confirms it. Run `todo sync --later-from` here: the
+  left-over items are the tail's.
 - Run an `ask` fix without the user's `yes`, or a `user` fix at all; never stash, reset or
   clean to make a probe pass.
 - Merge a slice PR or dispatch a lead; that is `/roadmap:run`.
@@ -447,7 +521,7 @@ fails: stop and report it; run nothing after it. Any other reply is a no: say
 ## Re-entry
 A tail that died, a release that stopped, a release merge still pending, or a close that
 stopped part way: type `/roadmap:done` again, from any checkout. It reads the state file,
-finishes what the tail left, releases what is not released, merges a pending release PR once
+finishes what the tail left, reads the hold on open tasks anew each time, releases what is not released, merges a pending release PR once
 its head is still the approved one plus `docs/roadmap/` (else it asks again), and resumes the
 close at its first step not yet done. The prod tag question comes only in the turn that
 closes; after that, `/roadgit:prod` in the main checkout moves the tag.

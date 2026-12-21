@@ -37,7 +37,12 @@ What you do
 Finish
 Write exactly this block with the Write tool to `$report_path`, then reply with exactly two
 lines as the last thing you say: `report: $report_path` and `status: <the block's status>`. If
-that file cannot be written, reply with the block itself instead:
+the Write tool refuses your report file, from that refusal on never write it another way: no
+shell command, no other tool, no other file name. Keep your failed-attempt lines, and reply
+once, in place of the two lines and as the last thing you say: start the reply with the block
+below, then write a line `## Attempts` and those lines under it, so a reply cut short loses
+attempt lines, never the block. The orchestrator saves that reply as your report file. The
+block:
 
     ## Librarian report
     - notes: <raw notes compiled>

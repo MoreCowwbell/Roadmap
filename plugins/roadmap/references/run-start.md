@@ -13,7 +13,8 @@ write `STATE` out in full in every command you run.
 STATE brief
 ```
 
-`brief` prints plain text, not JSON: its first line is `roadmap <slug> status=<status> wave=<N> trunk=<trunk>`,
+`brief` prints plain text, not JSON: its first line is
+`roadmap <slug> status=<status> wave=<N> trunk=<trunk> merged=<merged slices>/<all slices>`,
 then, each only when it holds something, the go (`go:`), the models (`models:`), one line per slice that is not merged
 (status, flags, age, PR, launcher, title), the open agents (`agents:`), the paused slices
 (`paused:`), what waits for the user (`waiting:`), the watcher (`watcher:`), a return from a usage
@@ -76,9 +77,8 @@ Then, by the header status:
   commit with `CLAUDE.md` added (`git add CLAUDE.md docs/roadmap && ...`), §4 (`board start`),
   and `references/planning.md` from step 3. Its step 6 prints the approval line naming the
   round's new worktrees and ends the turn; the next `/roadmap:run` builds them.
-- `merged`: print the close lines of `references/tail.md` step 9 (from `Look at the trunk <trunk> first`
-  to `Instructions:`), filled in, then `Next:` and the `text` of `STATE kickoff next`
-  (the one statement of the choice, tune or done), and stop. The user looks at the result first.
+- `merged`: print the `text` of `STATE kickoff next` word for word, with no label above it, and
+  stop.
 - `released`: say `Roadmap <slug> is closed.` and stop; with `close_incomplete` true in
   `STATE locate`, say `/roadmap:done finishes the close.` instead.
 

@@ -1,11 +1,11 @@
 ---
 name: status
-description: Any time, from any checkout of the repo — finds home through the roadmap marker, reads the roadmap state file, git and gh; redraws the map with live slice states and last-commit ages; lists the board URL, open PRs, blocked slices with the line to type, gates by kind with their state (ready or waiting, and for what), flagged leads, stranded raw notes, the other repositories and the gates waiting on the user with the instruction file, and the close lines at merged; ends with the clean-session Next block. `tick <gate>...` marks gates done. Triggers on /roadmap:status [tick <gate>...]. User-invoked only.
-argument-hint: "[tick <gate>...]"
+description: Any time, from any checkout of the repo — finds home through the roadmap marker, reads the roadmap state file, git and gh; redraws the map with live slice states and last-commit ages; lists the board URL, open PRs, blocked slices with the line to type, gates by kind with their state (ready or waiting, and for what), flagged leads, stranded raw notes, the other repositories and the gates waiting on the user with the instruction file; ends with the closing message at merged and released, else the clean-session Next block. `tick <gate>...` marks gates done; `later <gate>` moves an advisory gate after the release. Triggers on /roadmap:status [tick <gate>... | later <gate>]. User-invoked only.
+argument-hint: "[tick <gate>... | later <gate>]"
 disable-model-invocation: true
 ---
 
-# /roadmap:status [tick <gate>...]
+# /roadmap:status [tick <gate>... | later <gate>]
 
 Read "${CLAUDE_PLUGIN_ROOT}/references/wording.md" and "${CLAUDE_PLUGIN_ROOT}/references/rules.md" before anything else; they apply until this command ends.
 
@@ -32,13 +32,19 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/roadmap_state.py" --data "${CLAUDE_PLUGIN
 false: say `Home (<home>) is missing; /roadmap:next says what to do.` and stop. Otherwise
 every later call runs as `cd "<home>" && ...`, with `<home>` from `locate`.
 
-## 1. Tick first, when asked
+## 1. Tick or later first, when asked
 
 `tick <gate>...`: `roadmap_state.py tick <gate>...` (several ids in one call; every id is
 checked before any is ticked; refuses outside home; an unknown gate id is named in the error
 and nothing is ticked). Then on the trunk `<trunk>` from home (`<home>`), per
 `references/git-rules.md`:
 `cd "<home>" && git add docs/roadmap && git commit -m "Update roadmap <slug>" && python3 "${CLAUDE_PLUGIN_ROOT}/scripts/roadmap_state.py" --data "${CLAUDE_PLUGIN_DATA}" trunk push`.
+
+`later <gate>`: `roadmap_state.py gates later <gate>` (one id; refuses outside home; an open
+`advisory` gate only, so a ticked gate and a `slice` or `release` gate are refused with the
+reason). The gate then waits for the release: its `ready-when` becomes `status:released`, and
+the Log keeps the value it had. `moved: false` means it already waited for the release: say so,
+and commit nothing. Otherwise make the same bookkeeping commit as `tick`.
 
 ## 2. Read
 
@@ -89,12 +95,13 @@ A dirty tree or a foreign checkout: report only.
 5. Gates still open (`open: true`), grouped by `kind`, the ids being the union of `blocks` and
    `handoff-blocks`, each line ending with its `state`: ` · ready` (the user can act now) or
    ` · waiting for <waits_for>`:
-   - `advisory`: `<id> (<owner>) — <done-when>`, listed only; nothing waits on it.
+   - `advisory`: `<id> (<owner>) — <done-when>`. The run never waits on it; one due before the
+     review holds `/roadmap:done`.
    - `slice`: `<id> (<owner>) holds <ids> — <done-when>`, plus ` Look at: <look_at>.` when the
      gate's `look_at` is not empty (an absolute path or a URL, or the sentence that the slice
-     named no file).
+     named no file or that the link's path is not there yet).
    - `release`: `<id> (<owner>) — <done-when>`, plus ` Preview: <preview_url>.` when
-     `preview_url` is set, and ` Look at: <look_at>.` when `look_at` is not empty. Once it matches: `/roadmap:status tick <id>`, then `/roadmap:done`.
+     `preview_url` is set, and ` Look at: <look_at>.` when `look_at` is not empty. `/roadmap:done` asks about it.
 6. Flagged leads (`flags` holds `stale`, `orphaned`, `lead-lost`, `gone` or `no-base-sha`):
    `<id> <flags> <age_min>m`, with the one line of what `/roadmap:run` does about it:
    - `stale` with a live lead: message it once; relaunch once its age passes twice `stale-after`, unless it is extended.
@@ -117,27 +124,17 @@ A dirty tree or a foreign checkout: report only.
    Under them, when any gate waits on the user: `Instructions: <you_path>` (the generated
    `docs/roadmap/<slug>.you.md`, which lists them under `Do now` and `Later` and walks the user
    through each step).
-9. At status `merged`, the close lines, filled in:
-
-   ```
-   Look at the trunk <trunk> first (<preview-url>), then choose one of the two ways under Next.
-   /roadmap:done is the whole close: the release, the main checkout's pull, the prod tag question, the close. /roadgit:release and /roadgit:prod are not needed for a roadmap.
-   Instructions: docs/roadmap/<slug>.you.md
-   ```
-
-   These lines offer no choice and name no folder: the `Next:` block of step 10 is the one
-   statement of the choice, tune or done, each with its folder.
-   No `preview_url`: drop ` (<preview-url>)`. The trunk is main: the whole-close line reads
-   `/roadmap:done is the whole close: the main checkout's pull, the prod tag question, the close. /roadgit:prod is not needed for a roadmap.`
-   At `tuning`:
+9. At `tuning`:
    `Tune round <tune_round> in progress.`
-10. `Next:` and, under it, the `text` of `roadmap_state.py kickoff next`, verbatim: where to
-   open a clean session, the line(s) to paste for the status at hand (at `merged`, the two
-   choices, `/roadmap:tune` or `/roadmap:done`, each with its folder), and one `Yours first:`
-   line per gate that is ready now. Status only prints it; it starts nothing.
+10. The `text` of `roadmap_state.py kickoff next`. At `merged` and `released` it is the closing
+   message: print it word for word, with no label above it. At any other status print `Next:`
+   and, under it, the `text` word for word: where to open a clean session and the line(s) to
+   paste for the status at hand, then, while a task is ready, the line that counts the tasks
+   under "Do now" and the task file's prompt to paste. Status only prints it; it starts
+   nothing.
 
 ## Never
-- Write anything but the gate tick and the Map section, and the Map only through
+- Write anything but the gate tick, the move of `later`, and the Map section, and the Map only through
   `--write-map` followed by its bookkeeping commit on a clean tree.
 - Dispatch, merge, or relaunch; that is `/roadmap:run`.
 - Write to main when the trunk `<trunk>` is not main. Invoke `/roadgit`.

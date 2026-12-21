@@ -2,9 +2,10 @@
 
 Run follows this file when every repo slice of every wave is merged or parked, after the last
 compile and the last worktree removal, and again after each tune round's wave. `/roadmap:done`
-follows it for an orphaned tail. The tail ends at status `merged`: the user looks at the
-result, then types `/roadmap:done` (the whole close: release, main checkout pull, prod tag
-question, close) or `/roadmap:tune` (one more round).
+follows it for an orphaned tail. The tail ends at status `merged`, with the closing message
+of step 9: the tasks due before the review first, then the review, where the user types
+`/roadmap:done` (the whole close: release, main checkout pull, prod tag question, close) or
+`/roadmap:tune` (one more round).
 
 Every `STATE <subcommand>` below is the state tool command named by the `STATE` line of the
 skill you follow, run through Bash
@@ -30,10 +31,33 @@ trunk `<trunk>` from home (`<home>`), with the trailers `git-rules.md` names:
      `STATE log --from "<scratchpad>/tail-blocked.txt"`, make the bookkeeping commit,
      and stop with the output. The owner is the user; the line to type once it is fixed is
      `/roadmap:done`.
-   - A `- manual smoke:` line is not run. Keep its items for the report after step 9.
+   - A `- manual smoke:` line is not run. Keep its items for the closing facts below.
+   - Green, as the last act of this step: write the closing facts with the Write tool to
+     `<scratchpad>/close-facts.txt`, then run `STATE close facts --from "<scratchpad>/close-facts.txt"`.
+     One fact per line:
+     - `tests: <text>`: one line, each check's name and its counts, separated by `; `
+       (`tests: api 212 passed; web 88 passed, 2 skipped`).
+     - `review: <text>`: 5 lines at most, the `- manual smoke:` items first, then what lead
+       reports name as worth a look.
+     - `reason: <text>`: only when the state file or a lead report names a date or an event the
+       work is needed for, written without "because". Never invent one: no such fact, no line.
+
+     Each text is one line, not empty, and holds neither `status=` nor `removed worktree`. Any
+     other line, a second `tests` or `reason` line, or a sixth `review` line refuses the whole
+     file. Nothing to write: skip the call. A tune round's tail writes the facts again; the
+     last set replaces the earlier ones.
 2. **TODOS.** Run `STATE todo tick <id>` for each merged slice. A slice already
    ticked at a wave boundary prints `"ticked": false`; that is fine. Parked slices stay
-   unticked.
+   unticked. Then write what leads reported as left over (each lead report's `concerns`
+   other than `none`, and what the run left undone) with the Write tool to
+   `<scratchpad>/later.txt`, one item per line: `<slice id>: <text>`, or `run: <text>` for
+   the run's own. Run `STATE todo sync --later-from "<scratchpad>/later.txt"` (with nothing
+   left over, `STATE todo sync`). It writes two sections of `TODOS.md`:
+   `## Roadmap <slug>: follow-up`, the tasks done after the release, and
+   `## Roadmap <slug>: later`, the left-over items. The file holds only what this tail's run or
+   round left over, in the same order on a re-entry, never the items of an earlier tail again:
+   they would get new ids and stand twice. A tune round's tail runs it again and adds its own
+   items after the earlier ones.
 3. **Changelog.** `changelog` in `STATE status` names the repo's changelog, when it
    keeps one. When it names one, add one entry to
    that file: the roadmap slug, the slices merged with their PR numbers, the integration PRs,
@@ -63,9 +87,9 @@ trunk `<trunk>` from home (`<home>`), with the trailers `git-rules.md` names:
    line; say which line you added.
 6. **Status.** Run `STATE set header status=merged`, then `STATE log "merged"`,
    then `STATE status --write-map` for the final map. Setting `merged` regenerates
-   `docs/roadmap/<slug>.you.md` with its close lines. Then `STATE gates ready`:
-   gates waiting for the merge (every `release` gate by default) turn ready now; print each of
-   its `lines` (`Ready for you now: <title> — <instruction file>`) once.
+   `docs/roadmap/<slug>.you.md`. Then `STATE gates ready`: gates waiting for the merge
+   (every `release` gate by default) turn ready now. Do not print its `lines` here: the
+   closing message of step 9 names the tasks' count and the file.
 7. **Commit.** Run `STATE tail paths --note <raw note from step 4>`, the path the `tail-note`
    mark in `marks` holds (no `--note` when there is no such mark: step 4 wrote none). It prints `paths`, the paths of this commit that exist, and `command`, the
    `git add` of exactly those. On the trunk `<trunk>` from home (`<home>`), run that `command`
@@ -78,7 +102,7 @@ trunk `<trunk>` from home (`<home>`), with the trailers `git-rules.md` names:
    Never write the list by hand: one missing path makes `git add` refuse the whole list, and
    the commit never happens. Roadmap guarantees three paths here: `docs/roadmap` (the state file and
    `docs/roadmap/<slug>.you.md`), `CLAUDE.md` (step 5 writes it) and `TODOS.md` (intake's
-   `todo add` wrote it). It guarantees neither the repo's changelog file, when it keeps one,
+   `todo add` wrote it, step 2's `todo sync` writes to it). It guarantees neither the repo's changelog file, when it keeps one,
    nor the note: `paths` holds each only when it exists. `skipped` names every path left out,
    with why (`missing`, or `ignored` by `.gitignore`). When the trunk `<trunk>` is not main,
    this commit reaches main at the release `/roadmap:done` runs.
@@ -92,56 +116,11 @@ trunk `<trunk>` from home (`<home>`), with the trailers `git-rules.md` names:
    Say what it ran and its result. Then run
    `STATE log "captured <result>"` and make the bookkeeping commit, so a re-entry can
    tell the capture ran.
-9. **Release stop.** Print this block, filled in:
-
-   ```
-   Roadmap <slug> is on <trunk>: <n> slices merged, integration PR #<pr>, wiki compiled (<k> notes), <w> worktrees removed, TODOS ticked.
-   Release gate: <gate id> — <done-when>
-   When it matches: /roadmap:status tick <gate id>, then /roadmap:done
-   Look at the trunk <trunk> first (<preview-url>), then choose one of the two ways under Next.
-   /roadmap:done is the whole close: the release, the main checkout's pull, the prod tag question, the close. /roadgit:release and /roadgit:prod are not needed for a roadmap.
-   Instructions: docs/roadmap/<slug>.you.md
-   ```
-
-   The block offers no choice and names no folder: the `Next:` block printed after it is the
-   one statement of the choice, tune or done, each with its folder.
-
-   Fill it in from the state file:
-   - `<n>` counts the merged work slices, in this repository and in the others.
-   - `<pr>` is the integration PR from the Log's `integration PR #<pr> merged` line. Several
-     waves give several: write them all, `#74, #81`. Drop `integration PR #<pr>, ` when the
-     policy was per-slice throughout.
-   - `<k>` sums the Log's `compiled <notes> notes` lines. Drop `wiki compiled (<k> notes), `
-     when the repo has no wiki.
-   - `<w>` counts the Log's `removed worktree` lines.
-   - After a tune round, the first line ends `, tune round <n>.` with the header's `tune-round`.
-   - Print one `Release gate:` line per open `release`-kind gate. When the header has a
-     `preview-url`, append ` Preview: <preview-url>.` after the done-when.
-   - Several open release gates: the third line ticks each in turn,
-     `When it matches: /roadmap:status tick <a>, /roadmap:status tick <b>, then /roadmap:done`.
-   - No open release gate: drop the `Release gate:` and `When it matches:` lines.
-   - No `preview-url`: the close line reads `Look at the trunk <trunk> first, then ...`.
-   - The trunk is main: the second line reads `Trunk is main; the merges above were the release.`,
-     and the whole-close line reads `/roadmap:done is the whole close: the main checkout's pull, the prod tag question, the close. /roadgit:prod is not needed for a roadmap.`
-
-   Under the block, one line per other repository from `STATE repos list` whose
-   trunk is not main and that received a merge this roadmap (a `merged <id>` Log line for one
-   of its slices):
-
-   ```
-   Release <name>: /roadmap:done releases its trunk <trunk> to main too (home <home>)
-   ```
-
-   An other repository whose trunk is main gets no line: its merges were its release. With
-   such lines, `/roadmap:done` asks one release question for every repository and merges
-   this one last, with the close. `/roadgit:release`, typed by hand in any of these homes, stays
-   valid: `/roadmap:done` sees a release already made and skips it.
-
-   After the block, list any `- manual smoke:` items from step 1 as a checklist to walk before
-   `/roadmap:done`, every parked slice whose `wiki_notes` is above 0 as
-   `<id>: N raw notes on its branch, unmerged`, and each entry of the last librarian report's
-   `skipped` list (run §12) as `Raw notes skipped: <note> (<reason>)`. Then `Next:` and, under it, the `text` of
-   `STATE kickoff next` (at `merged` it offers two separate choices, `/roadmap:tune` or
-   `/roadmap:done`, each with what it does, a `Folder` line naming where to open the clean
-   session and a `Type:` line, then one `Yours first:` line per ready gate). Then
-   end the turn.
+9. **Release stop.** First, only when there is one, the lines about raw notes: every parked
+   slice whose `wiki_notes` is above 0 as `<id>: N raw notes on its branch, unmerged`, and each
+   entry of the last librarian report's `skipped` list (run §12) as
+   `Raw notes skipped: <note> (<reason>)`. Then run `STATE kickoff next` and print its `text`
+   word for word, with no label above it, as the last thing of the turn. It is message 1 while
+   a task due before the review is open (its `message` is 1), else message 2. The manual smoke
+   items are in it through `close facts` (step 1). Nothing is added to it by hand. Then end the
+   turn.

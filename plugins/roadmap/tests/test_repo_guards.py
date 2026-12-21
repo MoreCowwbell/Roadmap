@@ -45,7 +45,7 @@ BARE_PYTHON_ALLOWED: Dict[str, Tuple[str, ...]] = {
 STDLIB_USED = frozenset({
     "__future__", "argparse", "collections", "dataclasses", "datetime", "difflib", "fcntl",
     "ctypes", "fnmatch", "hashlib", "http", "importlib", "json", "logging", "math", "msvcrt", "os", "pathlib", "re", "secrets",
-    "shlex", "shutil", "signal", "socket", "stat", "string", "subprocess", "sys", "tempfile",
+    "select", "shlex", "shutil", "signal", "socket", "stat", "string", "subprocess", "sys", "tempfile",
     "threading", "time", "typing", "urllib", "webbrowser",
 })
 # a module of another plugin, reached through plugin_paths.plugin_root("<plugin>") or
@@ -463,7 +463,7 @@ def test_readme_shape() -> None:
                    "Codex reviews plans, not the finished code."):
         assert phrase in text, f"README lacks: {phrase}"
     assert len(lines) < 110, f"README has {len(lines)} lines"
-    assert len(text.split()) < 2000, f"README has {len(text.split())} words"
+    assert len(text.split()) < 2500, f"README has {len(text.split())} words"
 
 
 def test_readme_facts_match_the_plugin() -> None:

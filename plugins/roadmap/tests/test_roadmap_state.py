@@ -7,7 +7,6 @@ import os
 import re
 import shlex
 import shutil
-import signal
 import subprocess
 import sys
 import time
@@ -4034,6 +4033,61 @@ def test_parse_report_kinds(kind: str) -> None:
         rs.parse_report(REPORTS[other], kind)
 
 
+# a refused Write: the agent replies with its block first, then `## Attempts` and its failed-attempt lines (the
+# kickoffs' one rule), and a notification is cut at its end near 4,000 characters
+REPLY_CUT_AT = 4000
+REPLY_BLOCKS: dict[str, tuple[str, str]] = {
+    "lead": ("lead", REPORT.replace("Some chatter.\n\n", "") + "- flaky: none\n- look-at: review docs/out/report.md\n"),
+    "planner": ("planner", REPORTS["planner"]),
+    "integrator": ("integrator", REPORTS["integrator"]),
+    "librarian": ("librarian", REPORTS["librarian"]),
+    "merge-forward": ("lead", REPORT.replace("Some chatter.\n\n", "").replace(
+        "concerns: none", "concerns: src/app.ts: kept both sides")),
+}
+
+
+def _attempts_reply(block: str) -> str:
+    """The block, then `## Attempts` with long failed-attempt lines, some of them shaped like the block's own keys."""
+    attempts = [
+        f"- attempt {n}: status: blocked; concerns: the check stayed red; look-at: review docs/wrong.md; "
+        + "the full output of the failed run was " + "x" * 120
+        for n in range(1, 30)
+    ]
+    attempts += ["- status: blocked", "- concerns: an attempt, not the report", "- look-at: review docs/wrong.md"]
+    return block + "\n## Attempts\n" + "\n".join(attempts) + "\n"
+
+
+@pytest.mark.parametrize("name", [*REPLY_BLOCKS, "cut"])
+def test_report_reply_block_first_then_attempts_parses_whole_and_cut(name: str) -> None:
+    kind, block = REPLY_BLOCKS[name] if name != "cut" else ("cut", _cut_report().replace("chatter\n\n", ""))
+    reply = _attempts_reply(block)
+    assert len(reply) > REPLY_CUT_AT, "the cut must fall inside the attempt lines"
+    alone = rs.parse_report(block, kind)
+    assert rs.parse_report(reply, kind) == alone
+    cut = reply[:REPLY_CUT_AT]
+    assert "## Attempts" in cut and rs.parse_report(cut, kind) == alone, "a cut removes attempt lines, never the block"
+    if kind == "lead":
+        heading = rs.REPORT_SPECS["lead"][0]
+        for text in (reply, cut):
+            assert rs.report_look_at(rs._report_block(text, heading)) == rs.report_look_at(rs._report_block(block, heading))
+    if name == "lead":
+        assert alone["look-at"] == [{"gate": "review", "value": "docs/out/report.md"}]
+
+
+@needs_git
+def test_agent_end_reads_a_reply_with_its_block_first_then_attempts(tmp_path: Path) -> None:
+    home = make_repo(tmp_path)
+    make_state(home)
+    reply = tmp_path / "report-integrator-w1.md"
+    reply.write_text(_attempts_reply(_integrator_report("one seam fixed"))[:REPLY_CUT_AT], encoding="utf-8")
+    assert run_cli(home, "agent", "start", "integrator-w1", "--role", "integrator", "--subject", "1").returncode == 0
+    out = run_cli(home, "agent", "end", "integrator-w1", "--outcome", "blocked", "--from", str(reply))
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert json.loads(out.stdout)["log"].endswith("report: one seam fixed")
+    out = run_cli(home, "report", str(reply), "--kind", "integrator")
+    assert out.returncode == 0 and json.loads(out.stdout)["concerns"] == "one seam fixed"
+
+
 def test_report_wiki_measure_is_optional() -> None:
     planner = REPORTS["planner"] + "- wiki: 3 searches, 2 cited\n"
     assert rs.parse_report(planner, "planner")["wiki"] == "3 searches, 2 cited"
@@ -4631,35 +4685,12 @@ def test_render_merge_forward(tmp_path: Path) -> None:
     assert "$" not in text and "git merge origin/dev" in text and "never rebase" in text
 
 
-CLOSE_NOTE = "a clean session there: /clear if this session is already in it, else a new session"
-
-
-def _close_block(home: str, done_from: str, trunk: str, main: str = "main") -> list[str]:
-    """The hand-off at merged, as the owner reads it: one opening line, then tune or done, each
-    with what it does, a `Folder` line ending in its folder and a `Type:` line."""
-    def folder(path: str) -> str:
-        return f"  Folder ({CLOSE_NOTE}): {path}"
-
-    done_what = (
-        f"Or release and close: asks once, then releases the trunk {trunk} to {main}"
-        " (this may deploy your live site) and closes the roadmap."
-        if trunk != main else f"Or close: {main} already holds the work, so this only closes the roadmap."
-    )
-    return [
-        f"The work is merged into the trunk {trunk}. Choose one of these two:",
-        "Either improve it: one more round of fixes to what this roadmap built, on the same board, ending back here.",
-        folder(home), "  Type: /roadmap:tune",
-        "",
-        done_what,
-        folder(done_from), "  Type: /roadmap:done",
-    ]
-
-
 def test_render_next_kickoff(tmp_path: Path) -> None:
     state = make_state(tmp_path)
     home = Path(state.header["home"]).as_posix()
     you = f"{home}/docs/roadmap/demo.you.md"
     head = f"Next, in a clean session: /clear here, or a new session in {home}"
+    paste = f'  `Read {you} and guide me through the tasks under "Do now", one at a time.`'
 
     def block(status: str, **payload: Any) -> str:
         state.header["status"] = status
@@ -4669,25 +4700,36 @@ def test_render_next_kickoff(tmp_path: Path) -> None:
     assert block("intake", next_command="/roadmap:intake") == f"{head}\n  /roadmap:intake"
     for status in ("setup", "planning", "manifest", "tuning"):
         assert block(status, next_command="/roadmap:run") == f"{head}\n  /roadmap:run", status
-    # running: ready slice gates ride on the run line; every ready user gate gets a Yours first line
+    # running: ready slice gates ride on the run line; the ready user tasks are counted, then the task file's prompt
     assert block("running", next_command="/roadmap:run", gates_ready=["keys", "infra"]) == (
-        f"{head}\n  /roadmap:run tick keys\nYours first: Second API key — {you}\nYours first: Infra repo trunk — {you}"
+        f"{head}\n  /roadmap:run tick keys\n"
+        f"2 manual tasks need you first. In a clean Claude session in `{home}`, paste:\n{paste}"
     )
-    merged = block("merged", next_command="/roadmap:done", trunk="dev", main_branch="main", main_checkout="C:/main")
-    assert merged == "\n".join(_close_block(home, home, "dev")), merged
+    assert block("running", next_command="/roadmap:run", gates_ready=["infra"]).splitlines()[2] == (
+        f"1 manual task needs you first. In a clean Claude session in `{home}`, paste:"
+    )
+    # merged: a closing message, never the Next block; keys and infra are open and ready, so they hold the close
+    merged = block("merged", next_command="/roadmap:done", trunk="dev", main_branch="main", main_checkout="C:/main",
+                   slices=[])
+    assert merged.startswith("**Demo is built and merged into the trunk `dev`, and every check passes. 2 manual tasks"
+                             " need you before you can review it.**") and "Next, in" not in merged, merged
     state.header["home-created"] = "yes"
-    merged = block("merged", next_command="/roadmap:done", trunk="dev", main_branch="main", main_checkout="C:/main")
-    assert merged == "\n".join(_close_block(home, "C:/main", "dev")), merged
+    merged = block("merged", next_command="/roadmap:done", trunk="dev", main_branch="main", main_checkout="C:/main",
+                   close_holds=[])
+    assert merged.startswith("**Demo is ready for your review.") and "in `C:/main`, type `/roadmap:done`" in merged, merged
     # a running roadmap with nothing open: one command, done, which finishes the tail and stops
     # at merged; never tune, which refuses at running. From the main checkout when intake made home.
     running = block("running", next_command="/roadmap:done", trunk="main", main_branch="main", main_checkout="C:/main")
     assert running == (
         "Next, in a new session in C:/main\n"
-        "  /roadmap:done   (finishes the run's last steps and stops at merged, where you choose: tune or close)"
+        "  /roadmap:done   (finishes the run's last steps and stops at merged with the closing message)"
     ), running
     state.header["home-created"] = "no"
     assert block("running", next_command="/roadmap:done") == f"{head}\n  {rs.DONE_FINISH}"
-    assert block("released", next_command="none", gates_ready=["infra"]) == f"{head}\n  /roadmap:intake   (new work)"
+    # released: message 3, which replaces the line for new work
+    assert block("released", next_command="none", gates_ready=["infra"], trunk="main", main_branch="main") == (
+        "**Demo is closed. It was built on `main`, so there was no release.**"
+    )
     # the CLI's old call shape: next_command alone still renders
     state.header["status"] = "planning"
     assert rs.render_kickoff("next", state, tmp_path, None, {}, "dev", "/roadmap:run").endswith("\n  /roadmap:run")
@@ -4704,8 +4746,11 @@ def test_cli_kickoff_and_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     next_text = json.loads(out.stdout)["text"]
     posix = Path(home).resolve().as_posix()
     assert next_text.splitlines()[:2] == [f"Next, in a clean session: /clear here, or a new session in {posix}", "  /roadmap:run"]
-    assert f"Yours first: Second API key — {posix}/docs/roadmap/demo.you.md" in next_text
-    assert set(json.loads(out.stdout)) == {"kind", "text", "out"}
+    assert next_text.splitlines()[2:] == [
+        f"2 manual tasks need you first. In a clean Claude session in `{posix}`, paste:",
+        f'  `Read {posix}/docs/roadmap/demo.you.md and guide me through the tasks under "Do now", one at a time.`',
+    ], next_text
+    assert set(json.loads(out.stdout)) == {"kind", "text", "out", "message"} and json.loads(out.stdout)["message"] == 0
     report = tmp_path / "report.md"
     report.write_text(REPORT, encoding="utf-8")
     assert json.loads(run_cli(home, "report", str(report)).stdout)["status"] == "done"
@@ -4856,6 +4901,52 @@ def test_rendering_a_kickoff_removes_the_report_an_earlier_agent_left(
     assert run_cli(home, "kickoff", "lead", "api").returncode == 0, "no leftover file: nothing to remove, no error"
 
 
+def test_each_kickoff_names_the_answers_file_of_its_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _private_data: Path,
+) -> None:
+    """`answers_path` is `<runfiles>/answers-<agent name>.md`, for the agent whose report is `report_path`; the
+    lead kickoff names it, filled in."""
+    folder = rs.runfiles_dir(_private_data, tmp_path, "demo")
+    state, texts = _all_kickoffs(tmp_path, monkeypatch)
+    for kind, ident, name in (("lead", "api", "lead-api"), ("planner", "docs", "plan-docs"), ("cut", "api", "cut-api"),
+                              ("merge-forward", "api", "mf-api"), ("recheck", "docs", "plan-docs")):
+        values = rs.kickoff_vars(state, tmp_path, ident, None, "dev", kind)
+        assert values["report_path"] == (folder / f"report-{name}.md").as_posix(), kind
+        assert values["answers_path"] == (folder / f"answers-{name}.md").as_posix(), kind
+    for kind, name in (("integrator", "integrator-w1"), ("librarian", "librarian-w1")):
+        values = rs.kickoff_vars(state, tmp_path, "", None, "dev", kind)
+        assert values["report_path"] == (folder / f"report-{name}.md").as_posix(), kind
+        assert values["answers_path"] == (folder / f"answers-{name}.md").as_posix(), kind
+    assert "answers_path" in rs.KICKOFF_KEYS
+    assert rs.kickoff_vars(state, tmp_path, "", None, "dev")["answers_path"] == "", "no slice, no lead name"
+    assert f"read `{(folder / 'answers-lead-api.md').as_posix()}` when that file exists" in " ".join(texts["lead-api"].split())
+
+
+def test_rendering_a_kickoff_keeps_the_answers_file_and_removes_the_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _private_data: Path,
+) -> None:
+    """A relaunch renders the kickoff again: the earlier report goes, the user's answers stay for the new agent."""
+    monkeypatch.setenv("ROADMAP_NO_GH", "1")
+    monkeypatch.setenv("ROADMAP_NO_FETCH", "1")
+    home = make_repo(tmp_path)
+    make_state(home)
+    (home / "docs" / "plans").mkdir(parents=True, exist_ok=True)
+    (home / "docs" / "plans" / "api.md").write_text(HANDOFF, encoding="utf-8")
+    state = rs.load_state(home, None)
+    rs.apply_set(state, "slice", "api", ["plan=docs/plans/api.md"])
+    rs.save_state(state)
+    folder = rs.runfiles_dir(_private_data, home, "demo")
+    folder.mkdir(parents=True)
+    report, answers = folder / "report-lead-api.md", folder / "answers-lead-api.md"
+    answer = "2026-12-19 16:58 approved: keep the old endpoint\n"
+    answers.write_text(answer, encoding="utf-8")
+    report.write_text(REPORT, encoding="utf-8")
+    out = run_cli(home, "kickoff", "lead", "api", "--prompt-to", str(folder / "lead-api.md"))
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert not report.exists(), "the earlier report is removed"
+    assert answers.read_text(encoding="utf-8") == answer, "the answers file stays as it was"
+
+
 def test_a_report_file_that_cannot_be_removed_does_not_stop_the_render(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _private_data: Path,
 ) -> None:
@@ -4911,7 +5002,7 @@ def test_each_kickoff_names_its_report_path_and_the_two_line_reply(
         assert f"with the Write tool to `{path}`" in flat, name
         assert f"reply with exactly two lines as the last thing you say: `report: {path}` and" in flat, name
         assert "`status: <the block's status>`" in flat, name
-        assert "If that file cannot be written, reply with the block itself instead" in flat, name
+        assert "If the Write tool refuses your report file, from that refusal on never write it another way" in flat, name
     for kind, name in (("lead", "lead-api"), ("planner", "plan-docs"), ("cut", "cut-api"),
                        ("merge-forward", "mf-api"), ("integrator", "integrator-w1"), ("librarian", "librarian-w1")):
         heading = rs.REPORT_SPECS[rs.AGENT_REPORT_KINDS.get(kind, kind)][0]
@@ -4928,6 +5019,9 @@ def test_lead_kickoff_look_at_check_runs_on_the_report_path(tmp_path: Path, _pri
     path = (rs.runfiles_dir(_private_data, tmp_path, "demo") / "report-lead-api.md").as_posix()
     assert f'{rs.state_command()} look-at-check "{path}" review' in flat
     assert "scratchpad folder, run" not in flat and "then reply with that block" not in flat
+    # a report file the Write tool refused is not there: no check on it, the look-at lines go in the replied block
+    assert ("If the Write tool refuses that file, run no check: put the `look-at` lines in the block you reply with."
+            in flat)
 
 
 def _pointer(path: Path | str) -> str:
@@ -5035,7 +5129,7 @@ def test_runfiles_kickoff_and_report_on_a_released_version_state(tmp_path: Path,
     report.write_text(REPORT, encoding="utf-8")
     assert json.loads(run_cli(home, "report", str(report)).stdout)["status"] == "done"
     kickoff = run_cli(home, "kickoff", "next")
-    assert kickoff.returncode == 0 and set(json.loads(kickoff.stdout)) == {"kind", "text", "out"}
+    assert kickoff.returncode == 0 and set(json.loads(kickoff.stdout)) == {"kind", "text", "out", "message"}
     assert json.loads(run_cli(home, "runfiles", "--clear").stdout)["removed"] is True
 
 
@@ -5931,6 +6025,172 @@ def test_remove_worktrees_with_an_open_file_posix(tmp_path: Path, monkeypatch: p
     assert result == {"removed": [wt.as_posix()], "skipped": []} and not wt.exists()
 
 
+windows_long_paths = pytest.mark.skipif(os.name != "nt", reason="the 260-character path limit is Windows only")
+
+
+def _extended(path: Path) -> str:
+    """`path` in the Windows extended-length form, built here, never by `rs._long_path`."""
+    return "\\\\?\\" + os.path.abspath(str(path))
+
+
+def _long_tree(folder: Path) -> str:
+    """Folders under `folder`, made through the extended-length form (this machine has no long-path
+    support), down to a file whose full path is over 300 characters; that file's extended form."""
+    current = _extended(folder)
+    while len(current) < 300:
+        current = os.path.join(current, "segment-" + "x" * 40)
+        os.mkdir(current)
+    deep = os.path.join(current, "deep.txt")
+    with open(deep, "w", encoding="utf-8") as handle:
+        handle.write("x")
+    return deep
+
+
+def _plain(extended: str) -> str:
+    """The posix form callers see of an extended-length path."""
+    return Path(extended[len("\\\\?\\"):]).as_posix()
+
+
+def _drop_long_tree(folder: Path) -> None:
+    """Remove a tree a test built past 260 characters: pytest's own cleanup cannot delete it."""
+    if os.name == "nt":
+        shutil.rmtree(_extended(folder), ignore_errors=True)
+
+
+def test_long_path_leaves_posix_paths_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Outside Windows both helpers return their input unchanged (runs on every system)."""
+    inputs = ["/w/home-api", "rel/x", "/w/../x", "C:\\x", "\\\\?\\C:\\x", "\\\\?\\UNC\\server\\share"]
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "name", "posix")
+        long_forms = [rs._long_path(p) for p in inputs]
+        plain_forms = [rs._plain_path(p) for p in inputs]
+    assert long_forms == inputs and plain_forms == inputs
+
+
+@windows_long_paths
+def test_long_path_forms_on_windows() -> None:
+    assert rs._long_path("C:\\x\\y") == "\\\\?\\C:\\x\\y"
+    assert rs._long_path("C:/x/../y") == "\\\\?\\C:\\y", "absolute and normalised before the prefix"
+    assert rs._long_path("rel") == "\\\\?\\" + os.path.abspath("rel")
+    assert rs._long_path("\\\\server\\share\\x") == "\\\\?\\UNC\\server\\share\\x"
+    assert rs._long_path("\\\\?\\C:\\x\\..") == "\\\\?\\C:\\x\\..", "already extended: kept as it is"
+    assert rs._plain_path("\\\\?\\C:\\x") == "C:\\x"
+    assert rs._plain_path("\\\\?\\UNC\\server\\share\\x") == "\\\\server\\share\\x"
+    assert rs._plain_path("C:\\x") == "C:\\x"
+
+
+@windows_long_paths
+@needs_git
+def test_remove_worktrees_deletes_a_leftover_past_260_characters(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A folder git unregistered, holding a file whose full path is over 300 characters, is deleted;
+    the plain delete stopped at 260 and reported it as locked."""
+    home, state, wt = _removal_state(tmp_path, monkeypatch)
+    _no_processes(monkeypatch)
+    _unregister(wt)
+    try:
+        deep = _long_tree(wt)
+        assert len(_plain(deep)) > 300
+        result = rs.remove_worktrees(rs.load_state(home, None), home, "dev", sleep=lambda s: None)
+        assert result == {"removed": [wt.as_posix()], "skipped": []}
+        assert not os.path.lexists(_extended(wt))
+        assert "\\\\?\\" not in rs.load_state(home, None).sections["Log"]
+    finally:
+        _drop_long_tree(wt)
+
+
+@windows_long_paths
+@needs_git
+def test_remove_worktrees_locked_past_260_characters_reads_plain(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An open file past 260 characters still stops the delete, reported by its plain path."""
+    home, state, wt = _removal_state(tmp_path, monkeypatch)
+    _no_processes(monkeypatch)
+    _unregister(wt)
+    try:
+        deep = _long_tree(wt)
+        with open(deep, encoding="utf-8"):
+            result = rs.remove_worktrees(rs.load_state(home, None), home, "dev", sleep=lambda s: None)
+        assert result["skipped"] == [{"path": wt.as_posix(), "reason": f"locked: {_plain(deep)}"}]
+        assert "?" not in result["skipped"][0]["reason"]
+        result = rs.remove_worktrees(rs.load_state(home, None), home, "dev", sleep=lambda s: None)
+        assert result == {"removed": [wt.as_posix()], "skipped": []} and not os.path.lexists(_extended(wt))
+    finally:
+        _drop_long_tree(wt)
+
+
+@windows_long_paths
+@needs_git
+def test_remove_worktrees_keeps_a_leftover_with_a_git_dir_past_260_characters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The `.git` guard walks the extended-length form too: a plain walk saw nothing past 260
+    characters, and the delete would take a repository the guard never looked at."""
+    home, state, wt = _removal_state(tmp_path, monkeypatch)
+    _no_processes(monkeypatch)
+    _unregister(wt)
+    try:
+        deep = _long_tree(wt)
+        nested = os.path.join(os.path.dirname(deep), ".git")
+        os.mkdir(nested)
+        result = rs.remove_worktrees(rs.load_state(home, None), home, "dev", sleep=lambda s: None)
+        assert result == {
+            "removed": [],
+            "skipped": [{"path": wt.as_posix(), "reason": f"leftover kept: it holds a .git directory: {_plain(nested)}"}],
+        }
+        assert os.path.isfile(deep)
+    finally:
+        _drop_long_tree(wt)
+
+
+@windows_long_paths
+def test_rmtree_once_takes_an_extended_length_path(tmp_path: Path) -> None:
+    """An input already in the extended-length form is used as it is; what comes back is plain."""
+    folder = tmp_path / "left"
+    folder.mkdir()
+    try:
+        deep = _long_tree(folder)
+        with open(deep, encoding="utf-8"):
+            assert rs._rmtree_once(Path(_extended(folder))) == _plain(deep)
+        assert rs._rmtree_once(Path(_extended(folder))) is None
+        assert not os.path.lexists(_extended(folder))
+    finally:
+        _drop_long_tree(folder)
+
+
+@needs_git
+def test_remove_worktrees_does_not_follow_inner_links(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A junction (Windows) and a symbolic link (where this machine may make one) inside a leftover
+    are deleted as links: the folder outside they point at keeps its file."""
+    home, state, wt = _removal_state(tmp_path, monkeypatch)
+    _no_processes(monkeypatch)
+    _unregister(wt)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("keep", encoding="utf-8")
+    links: list[str] = []
+    if os.name == "nt":
+        made = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(wt / "junction"), str(outside)], capture_output=True, text=True,
+        )
+        assert made.returncode == 0, made.stdout + made.stderr
+        links.append("junction")
+    try:
+        os.symlink(outside, wt / "symlink", target_is_directory=True)
+        links.append("symlink")
+    except (OSError, NotImplementedError):
+        pass  # no symlink right (Windows without developer mode): the junction still runs
+    if not links:
+        pytest.skip("no link can be made on this machine")
+    try:
+        if os.name == "nt":
+            _long_tree(wt)
+        result = rs.remove_worktrees(rs.load_state(home, None), home, "dev", sleep=lambda s: None)
+        assert result == {"removed": [wt.as_posix()], "skipped": []}, links
+        assert not os.path.lexists(_extended(wt) if os.name == "nt" else wt)
+        assert (outside / "keep.txt").read_text(encoding="utf-8") == "keep", links
+    finally:
+        _drop_long_tree(wt)
+
+
 def _board_script(tmp_path: Path, pid: str) -> Path:
     """A stand-in for roadmap_board.py: one startup line (`pid` is a Python expression, or
     empty for no line at all), then a 30 s sleep."""
@@ -5983,7 +6243,10 @@ def test_board_start_stores_the_servers_pid(tmp_path: Path, monkeypatch: pytest.
         result = rs.board_start(state, None)
         assert result == {"url": "http://127.0.0.1:5399/", "pid": 999999, "reused": False, "opened": False}
         assert len(spawned) == 1 and spawned[0].stdout is not None and spawned[0].stdout.closed
-        assert spawned[0].args[-2:] == ["--state", str(state.path)], "no --port unless given"
+        resolved = Path(state.path).resolve()
+        # home comes as an argument, the working folder is the board folder of the data folder
+        assert spawned[0].args[2:] == ["--state", str(resolved), "--root", str(resolved.parents[2]),
+                                       "--board-dir", str(rs.board_dir())], "no --port unless given"
         saved = rs.load_state(tmp_path, None)
         assert saved.header["board-pid"] == "999999" and saved.header["board-pid"] != str(spawned[0].pid)
         assert saved.header["board-url"] == "http://127.0.0.1:5399/"
@@ -8078,47 +8341,23 @@ def test_you_render_after_every_tick(tmp_path: Path, monkeypatch: pytest.MonkeyP
 
 
 @needs_git
-def test_you_render_at_merged_carries_the_close_lines(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("ROADMAP_NO_GH", "1")
-    monkeypatch.setenv("ROADMAP_NO_FETCH", "1")
-    home = make_repo(tmp_path)
-    _init_cli(home, tmp_path)
-    assert run_cli(home, "set", "header", "status=running").returncode == 0
-    assert "## At merged" not in _you(home).read_text(encoding="utf-8")
-    assert run_cli(home, "set", "header", "status=merged").returncode == 0
-    text = _you(home).read_text(encoding="utf-8")
-    section = text.split("## At merged")[1].split("## Done")[0]
-    posix = Path(home).resolve().as_posix()
-    assert "/roadmap:done" in section and "/roadmap:tune" in section
-    assert "Instructions: docs/roadmap/demo.you.md" in section and posix in section
-    # a trunk that is main has no release step
-    whole = ("/roadmap:done is the whole close: it pulls the main checkout, asks about the prod tag and closes."
-             " /roadgit:release and /roadgit:prod are not needed for a roadmap.")
-    lines = section.splitlines()
-    assert lines[lines.index("  Not satisfied:  /roadmap:tune") + 1] == whole
-    assert run_cli(home, "set", "header", "status=tuning").returncode == 0
-    assert "## At merged" in _you(home).read_text(encoding="utf-8")
-
-
-@needs_git
-def test_you_render_at_merged_names_the_whole_close_on_a_dev_trunk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_you_render_states_no_choice_at_any_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The closing message is the one statement of the choice (task 3.2): the task file has no `## At merged`
+    block at any status, and names neither `/roadmap:tune` nor a release."""
     monkeypatch.setenv("ROADMAP_NO_GH", "1")
     monkeypatch.setenv("ROADMAP_NO_FETCH", "1")
     home = make_repo(tmp_path, trunk="dev")
     _init_cli(home, tmp_path)
-    for created in ("no", "yes"):
-        assert run_cli(home, "set", "header", "status=merged", f"home-created={created}").returncode == 0
-        section = _you(home).read_text(encoding="utf-8").split("## At merged")[1].split("## Done")[0]
-        lines = section.splitlines()
-        assert "  Satisfied:      /roadmap:done   (asks once before releasing dev → main, then closes)" in lines
-        assert lines[lines.index("  Not satisfied:  /roadmap:tune") + 1] == (
-            "/roadmap:done is the whole close: it releases, pulls the main checkout, asks about the prod tag and"
-            " closes. /roadgit:release and /roadgit:prod are not needed for a roadmap."
-        ), created
+    for status in ("running", "merged", "tuning"):
+        for created in ("no", "yes"):
+            assert run_cli(home, "set", "header", f"status={status}", f"home-created={created}").returncode == 0
+            text = _you(home).read_text(encoding="utf-8")
+            for gone in ("## At merged", "Satisfied", "/roadmap:tune", "whole close", "dev → main"):
+                assert gone not in text, (status, created, gone)
 
 
 @needs_git
-def test_you_close_lines_send_done_to_the_main_checkout_when_intake_made_home(
+def test_status_payload_names_the_main_checkout_when_intake_made_home(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("ROADMAP_NO_GH", "1")
@@ -8128,17 +8367,8 @@ def test_you_close_lines_send_done_to_the_main_checkout_when_intake_made_home(
     git(main, "worktree", "add", "-q", "-b", "dev", str(home))
     _init_cli(home, tmp_path)
     assert run_cli(home, "set", "header", "status=merged", "home-created=yes").returncode == 0
-    section = _you(home).read_text(encoding="utf-8").split("## At merged")[1].split("## Done")[0]
-    main_posix, home_posix = main.resolve().as_posix(), home.resolve().as_posix()
-    assert (f"Type /roadmap:done from the main checkout, {main_posix}; /roadmap:tune from home ({home_posix})."
-            in section), section
-    assert "/roadmap:done" in section and "/roadmap:tune" in section
-    assert "from any checkout of" not in section, "done refuses inside the home it removes"
     payload = rs.gather_status(home, None, None, use_gh=False)
-    assert payload["main_checkout"] == main_posix and payload["home_created"] is True
-    # intake made no home: home is the main checkout and the wording stands
-    assert run_cli(home, "set", "header", "home-created=no", "status=merged").returncode == 0
-    assert "from any checkout of" in _you(home).read_text(encoding="utf-8")
+    assert payload["main_checkout"] == main.resolve().as_posix() and payload["home_created"] is True
 
 
 @needs_git
@@ -8257,7 +8487,7 @@ def test_render_you_leaves_non_paths_and_reads_kickoff(tmp_path: Path) -> None:
     assert "3. Type /roadmap:status then set SERVICE_KEY in .env." in text
     # the paste-prompt block and the state file stay as they were
     block = text.split("```")[1]
-    assert block.startswith(f"text\nRead {rs.you_path(home, 'demo').resolve().as_posix()}. Guide me"), block
+    assert block == f"text\n{rs.MESSAGE_PASTE_YOU.format(you=rs.you_path(home, 'demo').resolve().as_posix())}\n", block
     assert state.path.read_bytes() == before
 
 
@@ -8418,19 +8648,162 @@ def test_render_you_groups_do_now_and_later(tmp_path: Path) -> None:
     now, later = waiting.split("### Later")
     assert "### Do now" in now and "1. Second API key" in now and "Infra repo trunk" not in now
     assert "2. Infra repo trunk" in later and "   - Waits for: Dashboard UI. Do it once that is in." in later
-    assert "3. Release vars" in later and "   - Waits for: the merge." in later
+    later, review = later.split("### At the review")
+    assert "Release vars" not in now + later, "a release check is never a task of Do now or Later"
+    assert review == "\n\n3. Release vars\n   - Check: vars set\n   - " + rs.YOU_REVIEW_CONFIRM + "\n\n", review
     assert "/roadmap:status tick infra" in later, "a Later task can still be ticked"
-    assert 'Guide me through the tasks under "Do now"' in text
+    assert 'guide me through the tasks under "Do now"' in text
     # nothing ready yet: Do now says so, Later still lists the tasks
     rs.gate_row(state, "keys")["ticked"] = "yes"
     text = rs.render_you(state, tmp_path, merged_ids=set())
     assert rs.YOU_NOTHING_NOW in text.split("### Later")[0] and "1. Infra repo trunk" in text
-    # ui merged and the roadmap at merged: every task is under Do now
+    # ui merged and the roadmap at merged: every task but the release check is under Do now
     state.header["status"] = "merged"
     text = rs.render_you(state, tmp_path, merged_ids={"api", "ui"})
     assert "### Later" not in text and "Waits for" not in text
+    assert "1. Infra repo trunk" in text.split("### At the review")[0] and "2. Release vars" in text
+    # only the release check is open: Do now says nothing is left, without pointing at a Later that is not there
+    rs.gate_row(state, "infra")["ticked"] = "yes"
+    text = rs.render_you(state, tmp_path, merged_ids={"api", "ui"})
+    assert "### Do now\n\n" + rs.YOU_NOTHING_NOW_REVIEW + "\n" in text and rs.YOU_NOTHING_NOW not in text
     for modal in (" should ", " could ", " might "):
         assert modal not in text.lower()
+
+
+def _task_file_state(tmp_path: Path) -> rs.State:
+    """At merged, one task in each group: `infra` under Do now, the after-release `deploy` under Later, the release
+    check `rel` under At the review, and `keys` ticked under Done."""
+    state = rs.init_state("demo", tmp_path, TRIAGE)
+    state.path = tmp_path / rs.STATE_DIR / "demo.md"
+    rs.gate_row(state, "keys")["ticked"] = "yes"
+    state.gates.append(rs._blank_gate(id="deploy", title="Deploy the job",
+                                      **{"done-when": "the job runs", "ready-when": "status:released"}))
+    state.gates.append(rs._blank_gate(id="rel", title="Look at the preview", kind="release",
+                                      **{"done-when": "the preview reads right"}))
+    state.header["status"] = "merged"
+    return state
+
+
+def test_the_task_file_whole_at_merged(tmp_path: Path) -> None:
+    """Task 3.2: the prompt the closing messages print, the part for the session that reads the file (full commands
+    with this interpreter, this script and the data folder, from home; never a slash command), then one task in each
+    group, numbered across them; a release check carries no tick line."""
+    state = _task_file_state(tmp_path)
+    home = state.header["home"]
+    you = rs.you_path(tmp_path, "demo").resolve().as_posix()
+    tool = f'"{Path(sys.executable).as_posix()}" "{rs.SCRIPT_PATH.as_posix()}" --data "{rs.data_dir().as_posix()}"'
+    text = rs.render_you(state, tmp_path, merged_ids={"api", "ui"})
+    assert text == "\n".join([
+        "```text",
+        f'Read {you} and guide me through the tasks under "Do now", one at a time.',
+        "```",
+        "",
+        "# Roadmap demo: your tasks",
+        "",
+        "`roadmap_state.py you render` writes this file. Do not edit it. The next render replaces it.",
+        "To work through it, paste the block above into a Claude session.",
+        "",
+        "## For the Claude session that reads this file",
+        "",
+        "Run each command below through Bash, as written. `<id>` is the task's id.",
+        "",
+        '1. Work through the tasks under "Do now", one at a time, in their order.',
+        "2. For each task, say what to do and why. Verify its check where that is possible. Never print a secret.",
+        "3. When a task is done, tick it, commit the tick and push it, in place of its `Then type` line:",
+        f'   `cd "{home}" && {tool} tick <id> && git add docs/roadmap && git commit -m "Update roadmap demo"'
+        f" && {tool} trunk push`",
+        "4. Never run a slash command: this session cannot run one.",
+        "5. After each tick, read this file again: the tick replaced it.",
+        '6. When nothing is left under "Do now", run this command and print the `text` of its output word for word.',
+        "   Then stop.",
+        f'   `cd "{home}" && {tool} kickoff next`',
+        f"7. If a command of step 3 or 6 fails, show its error, tell the user to type `/roadmap:next` in `{home}`,"
+        " and stop.",
+        "   A task whose check does not pass stays open: tell the user what did not pass, and do not tick it.",
+        "",
+        "## Waiting on you",
+        "",
+        "### Do now",
+        "",
+        "1. Infra repo trunk",
+        "   - Holds: no slice.",
+        "   - Do this:",
+        "     1. Make this true: infra on dev.",
+        f"   - Then type, from `{home}`: `/roadmap:status tick infra`",
+        "   - When `/roadmap:run` waits in your terminal, type `done infra` there instead.",
+        "",
+        "### Later",
+        "",
+        "2. Deploy the job",
+        "   - Holds: no slice.",
+        "   - Waits for: the release. Do it after `/roadmap:done`.",
+        "   - Do this:",
+        "     1. Make this true: the job runs.",
+        f"   - Then type, from `{home}`: `/roadmap:status tick deploy`",
+        "   - When `/roadmap:run` waits in your terminal, type `done deploy` there instead.",
+        "",
+        "### At the review",
+        "",
+        "3. Look at the preview",
+        "   - Check: the preview reads right",
+        "   - `/roadmap:done` asks about it, and its go confirms it.",
+        "",
+        "## Done",
+        "",
+        "- [x] Second API key (ticked on an unknown date)",
+        "",
+    ]), text
+    assert rs.render_you(state, tmp_path, merged_ids={"api", "ui"}) == text, "two renders give the same text"
+    session = text.split("## For the Claude session that reads this file")[1].split("## Waiting on you")[0]
+    commands = re.findall(r"^   `(.+)`$", session, re.MULTILINE)
+    assert len(commands) == 2 and all(rs.SCRIPT_PATH.as_posix() in c and "/roadmap:" not in c for c in commands)
+
+
+def test_the_task_file_prompt_is_the_closing_message_prompt(tmp_path: Path) -> None:
+    """The fenced prompt is `MESSAGE_PASTE_YOU` filled in, the same string message 1 and the other statuses' block
+    print in backticks."""
+    state = _task_file_state(tmp_path)
+    prompt = rs.render_you(state, tmp_path, merged_ids={"api", "ui"}).split("```")[1][len("text\n"):].rstrip("\n")
+    assert prompt == rs.MESSAGE_PASTE_YOU.format(you=rs.you_path(tmp_path, "demo").resolve().as_posix())
+    message = rs.render_kickoff("next", state, tmp_path, None, {}, "dev", "",
+                                payload={"trunk": "dev", "main_branch": "main", "close_holds": ["infra"]})
+    assert f"\n`{prompt}`\n" in message, message
+    state.header["status"] = "running"
+    block = rs.render_kickoff("next", state, tmp_path, None, {}, "dev", "",
+                              payload={"next_command": "/roadmap:run", "gates_ready": ["infra"]})
+    assert block.endswith(f"\n  `{prompt}`"), block
+
+
+def test_the_task_file_without_a_data_folder_gives_no_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every state command needs the data folder (`require_home` reads the installation id there): a render that
+    does not know it names no command, and the user types the tick lines and `/roadmap:next`."""
+    state = _task_file_state(tmp_path)
+    monkeypatch.delenv("ROADMAP_DATA_DIR")
+    monkeypatch.setattr(sys.modules["plugin_paths"], "_DATA_OPTION", None)
+    text = rs.render_you(state, tmp_path, merged_ids={"api", "ui"})
+    session = text.split("## For the Claude session that reads this file")[1].split("## Waiting on you")[0]
+    assert rs.SCRIPT_PATH.as_posix() not in session and "--data" not in session
+    assert "3. This file gives no state command: its render did not know roadmap's data folder." in session
+    assert f'4. When nothing is left under "Do now", tell the user to type `/roadmap:next` in `{state.header["home"]}`' in session
+
+
+def test_the_next_block_counts_the_do_now_tasks(tmp_path: Path) -> None:
+    """The count of the other statuses' block is the number of tasks under the task file's "Do now": the ready user
+    tasks, never a `release` check (a fixture with no cut question and no task of parked slices, which "Do now"
+    lists and `close_holds` leaves out)."""
+    state = _task_file_state(tmp_path)
+    rs.gate_row(state, "keys")["ticked"] = "no"
+    state.header["status"] = "tuning"
+    merged = {"api", "ui"}
+    readiness = rs.gate_states(state, merged)
+    ready = [g["id"] for g in state.gates if readiness[g["id"]][0] == "ready" and g["owner"] == "user"
+             and g["ticked"] != "yes"]
+    assert "rel" in ready and len(ready) == 3, ready
+    do_now = rs.render_you(state, tmp_path, merged_ids=merged).split("### Do now")[1].split("###")[0]
+    tasks = re.findall(r"^\d+\. ", do_now, re.MULTILINE)
+    block = rs.render_kickoff("next", state, tmp_path, None, {}, "dev", "",
+                              payload={"next_command": "/roadmap:run", "gates_ready": ready})
+    assert len(tasks) == 2 and f"\n{len(tasks)} manual tasks need you first." in block, (tasks, block)
 
 
 @needs_git
@@ -8649,12 +9022,8 @@ def test_codex_run_task_returns_while_its_worker_holds_the_output(
     try:
         rc, out, err = rs._companion(["task", "--background", "--prompt-file", str(prompt)], 20)
         elapsed = time.monotonic() - started
-    finally:
-        if pid_file.is_file():
-            try:
-                os.kill(int(pid_file.read_text(encoding="utf-8")), signal.SIGTERM)
-            except OSError:
-                pass
+    finally:  # the worker ends on its stop file: its pid alone may be another process's by now
+        pid_file.with_name(pid_file.name + ".stop").write_text("", encoding="utf-8")
     assert (rc, err) == (0, ""), err
     assert rs.CODEX_JOB_RE.search(out).group(1) == "task-fake01-abc123"
     assert elapsed < 10, f"waited {elapsed:.1f}s for the worker"
@@ -9519,92 +9888,83 @@ def test_release_fixes_main_merge_asks_while_the_trunk_has_unpushed_work(tmp_pat
 
 
 def test_next_block_at_released_opens_in_the_main_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Message 3 names its folder for the after-release tasks: the main checkout when intake made home (the close
+    removed it), home otherwise."""
     state = make_state(tmp_path)
+    rs.apply_set(state, "gate", "infra", ["ready-when=status:released"])
     state.header.update({"status": "released", "home-created": "yes"})
     monkeypatch.setattr(rs, "main_checkout", lambda home: Path("C:/repo"))
-    text = rs.next_block(state, tmp_path, {"next_command": "none"})
-    assert text.splitlines()[0] == "Next, in a clean session: /clear here, or a new session in C:/repo", text
+    payload = {"next_command": "none", "trunk": "main", "main_branch": "main"}
+    text = rs.next_block(state, tmp_path, payload)
+    assert "Open a clean Claude session in `C:/repo` and paste this:" in text and "`Read C:/repo/TODOS.md and" in text, text
     state.header["home-created"] = "no"
     home = Path(state.header["home"]).as_posix()
-    assert rs.next_block(state, tmp_path, {"next_command": "none"}).splitlines()[0].endswith(f"session in {home}")
-
-
-def test_next_block_at_merged_is_an_either_or_with_folder_and_command_on_their_own_lines(tmp_path: Path) -> None:
-    """Merged, intake made home (trunk dev): one opening line, then tune or done, never one
-    after the other. Each choice names its folder first, then the command, each on a labelled
-    line of its own, and the folder ends its line, so a long path can no longer break inside
-    parentheses. /roadmap:done goes to the main checkout (the close removes home), so its choice
-    names no home."""
-    state = make_state(tmp_path)
-    state.header.update({"status": "merged", "home-created": "yes"})
-    home = Path(state.header["home"]).as_posix()
-    payload = {"next_command": "/roadmap:done", "trunk": "dev", "main_branch": "main", "main_checkout": "C:/main"}
-    text = rs.next_block(state, tmp_path, payload)
-    assert text.splitlines() == [
-        "The work is merged into the trunk dev. Choose one of these two:",
-        "Either improve it: one more round of fixes to what this roadmap built, on the same board, ending back here.",
-        f"  Folder ({CLOSE_NOTE}): {home}",
-        "  Type: /roadmap:tune",
-        "",
-        "Or release and close: asks once, then releases the trunk dev to main (this may deploy your live site) and closes the roadmap.",
-        f"  Folder ({CLOSE_NOTE}): C:/main",
-        "  Type: /roadmap:done",
-    ], text
-    done_choice = text.split("\n\n")[1]
-    assert home not in done_choice, "done never goes to the home it removes"
-    # a ready user gate: under both choices, after a blank line, never inside the second one
-    you = f"{home}/docs/roadmap/demo.you.md"
-    lines = rs.next_block(state, tmp_path, {**payload, "gates_ready": ["infra"], "you_path": you}).splitlines()
-    assert lines[-3:] == ["  Type: /roadmap:done", "", f"Yours first: Infra repo trunk — {you}"], lines
-
-
-def test_close_choices_never_say_here(tmp_path: Path) -> None:
-    """The skills print the block from home, whatever folder the session is in (/roadmap:done
-    finishing a run from the main checkout, /roadmap:status from another checkout), so no
-    Folder line may say "here": each carries the one note that is true from any folder."""
-    state = make_state(tmp_path)
-    state.header.update({"status": "merged", "home-created": "yes"})
-    main = tmp_path / "main"
-    main.mkdir()
-    payload = {"next_command": "/roadmap:done", "trunk": "dev", "main_branch": "main", "main_checkout": main.as_posix()}
-    for root in (tmp_path, main, tmp_path / "other"):
-        lines = rs.next_block(state, root, payload).splitlines()
-        folders = [line for line in lines if line.startswith("  Folder (")]
-        assert len(folders) == 2 and all(line.startswith(f"  Folder ({CLOSE_NOTE}): ") for line in folders), lines
-        assert not any(re.search(r"\bhere\b", line) for line in folders), folders
+    assert f"Open a clean Claude session in `{home}` and paste this:" in rs.next_block(state, tmp_path, payload)
 
 
 @pytest.mark.parametrize("created", ["yes", "no"])
 @pytest.mark.parametrize("trunk", ["dev", "main"])
 @pytest.mark.parametrize("ready", [[], ["infra"]])
 def test_next_block_at_merged_every_case(tmp_path: Path, created: str, trunk: str, ready: list[str]) -> None:
-    """Every merged case: two choices, Either then Or, each with its folder line before its command line; done
-    from the main checkout only when intake made home; no release or deploy promised when the
-    trunk is main; about ten lines."""
+    """Every merged case, whole: message 1 while a task holds the close (`ready` here), message 2 otherwise; done from
+    the main checkout only when intake made home, and then each choice names its folder; no release or deploy
+    promised when the trunk is main."""
     state = make_state(tmp_path)
     state.header.update({"status": "merged", "home-created": created})
     home = Path(state.header["home"]).as_posix()
     main_co = (tmp_path.parent / "elsewhere" / "main-checkout").as_posix()  # never under home
     you = f"{home}/docs/roadmap/demo.you.md"
     payload = {"next_command": "/roadmap:done", "trunk": trunk, "main_branch": "main", "main_checkout": main_co,
-               "gates_ready": ready, "you_path": you}
-    lines = rs.next_block(state, tmp_path, payload).splitlines()
-    done_from = main_co if created == "yes" else home
-    want = _close_block(home, done_from, trunk)
-    want += ["", f"Yours first: Infra repo trunk — {you}"] if ready else []
-    assert lines == want, lines
-    labelled = [line.strip().split(" ")[0] for line in lines if line.startswith("  ")]
-    assert labelled == ["Folder", "Type:", "Folder", "Type:"], lines
-    assert [line for line in lines if line.startswith("  Type: ")] == ["  Type: /roadmap:tune", "  Type: /roadmap:done"]
-    assert sum(line.startswith("Either ") for line in lines) == 1 and sum(line.startswith("Or ") for line in lines) == 1
-    tune_choice, done_choice = "\n".join(lines).split("\n\n")[:2]
-    assert (main_co in done_choice) is (created == "yes") and (main_co not in tune_choice)
+               "gates_ready": ready, "close_holds": ready, "you_path": you}
+    text = rs.next_block(state, tmp_path, payload)
+    lines = text.splitlines()
+    where = "the trunk `dev`" if trunk == "dev" else "`main`"
+    if ready:
+        want = [
+            f"**Demo is built and merged into {where}, and every check passes. 1 manual task needs you before you can"
+            " review it.**",
+            "",
+            "**Next: do these with Claude**",
+            f"Open a clean Claude session in `{home}` and paste this:",
+            "",
+            f'`Read {you} and guide me through the tasks under "Do now", one at a time.`',
+            "",
+            "When all are done, Claude tells you demo is ready to review.",
+        ]
+    else:
+        what = ("It asks once, then releases the trunk `dev` to `main` (this may deploy your live site)." if trunk == "dev"
+                else "It closes the roadmap; the work is already on main.")
+        tune = "type `/roadmap:tune` for one more round of fixes. You then come back to this message."
+        step_2 = ([
+            "**Step 2: choose**, each in a clean session in the folder it names",
+            f"- **It looks right:** in `{main_co}`, type `/roadmap:done`. {what}",
+            f"- **It needs changes:** in `{home}`, {tune}",
+        ] if created == "yes" else [
+            f"**Step 2: choose**, in a clean session in `{home}`",
+            f"- **It looks right:** type `/roadmap:done`. {what}",
+            f"- **It needs changes:** {tune}",
+        ])
+        want = [
+            "**Demo is ready for your review. It is merged into the trunk `dev` and every check passes. Nothing is live"
+            " yet.**" if trunk == "dev" else "**Demo is ready for your review. It is merged into `main` and every check"
+            " passes.**",
+            "",
+            f"**Step 1: review the result** on {where}",
+            "",
+            *step_2,
+            "",
+            "Recommended: `/roadmap:done` if the result looks right.",
+        ]
+    assert lines == want, text
+    assert rs.next_message(state, tmp_path, payload) == (1 if ready else 2)
+    assert "Next, in" not in text and "Folder" not in text and "Yours first" not in text
+    assert (f"`{main_co}`" in text) is (created == "yes" and not ready)
+    assert sum(line.startswith("- **It looks right:**") for line in lines) == (0 if ready else 1)
     if created == "yes":
-        assert home not in done_choice
+        assert f"in `{home}`, type `/roadmap:done`" not in text, "done never goes to the home it removes"
     if trunk == "main":
-        said = (lines[0] + " " + done_choice).lower()
-        assert not any(word in said for word in ("release", "deploy", "push")), said
-    assert len(want) - (2 if ready else 0) <= 8
+        assert not any(word in text.lower() for word in ("release", "deploy", "push")), text
+    assert "\n\n\n" not in text and all(line == line.rstrip() for line in lines), text
 
 
 def test_no_hand_off_line_ends_in_an_empty_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -9633,6 +9993,8 @@ def test_no_hand_off_line_ends_in_an_empty_folder(tmp_path: Path, monkeypatch: p
                                    if line.startswith("  Folder")]
                         folders += [line.rsplit(" session in ", 1)[1] for line in text.splitlines()
                                     if line.startswith("Next, in ")]
+                        # the closing messages and the task line name their folders in backticks
+                        folders += re.findall(r"session in `([^`]*)`", text) + re.findall(r"\bin `([^`]*)`, type", text)
                         for folder in folders:
                             assert folder and folder != "." and Path(folder).is_absolute(), (status, folder, text)
                         seen += len(folders)
@@ -9648,7 +10010,8 @@ def test_main_checkout_is_never_empty(tmp_path: Path) -> None:
 
 
 def test_next_block_header_unchanged_for_the_other_statuses(tmp_path: Path) -> None:
-    """Every status but the close keeps the one-folder header, home made by intake or not."""
+    """Every status but merged and released (a closing message) keeps the one-folder header, home made by intake
+    or not."""
     state = make_state(tmp_path)
     home = Path(state.header["home"]).as_posix()
     head = f"Next, in a clean session: /clear here, or a new session in {home}"
@@ -9656,7 +10019,7 @@ def test_next_block_header_unchanged_for_the_other_statuses(tmp_path: Path) -> N
         ("intake", "no", {"next_command": "/roadmap:setup"}),
         ("running", "yes", {"next_command": "/roadmap:run"}),
         ("tuning", "yes", {"next_command": "/roadmap:run"}),
-        ("released", "no", {"next_command": "none"}),
+        ("manifest", "no", {"next_command": "/roadmap:run"}),
     ]
     for status, created, payload in cases:
         state.header.update({"status": status, "home-created": created})
@@ -9665,8 +10028,8 @@ def test_next_block_header_unchanged_for_the_other_statuses(tmp_path: Path) -> N
 
 @needs_git
 def test_kickoff_next_at_merged_from_a_worktree_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A real worktree home intake made (trunk dev), through the CLI: tune names home, done names
-    the main checkout, both as absolute paths on lines of their own."""
+    """A real worktree home intake made (trunk dev), through the CLI: message 1 while the open tasks hold the close;
+    once they are ticked, message 2, where tune names home and done names the main checkout, both absolute."""
     monkeypatch.setenv("ROADMAP_NO_GH", "1")
     monkeypatch.setenv("ROADMAP_NO_FETCH", "1")
     main = make_repo(tmp_path)
@@ -9677,12 +10040,17 @@ def test_kickoff_next_at_merged_from_a_worktree_home(tmp_path: Path, monkeypatch
     assert run_cli(home, "set", "header", "status=merged", "home-created=yes").returncode == 0
     out = run_cli(home, "kickoff", "next")
     assert out.returncode == 0, out.stdout
-    lines = json.loads(out.stdout)["text"].splitlines()
+    first = json.loads(out.stdout)
+    assert first["message"] == 1 and first["text"].startswith("**Demo is built and merged into the trunk `dev`"), first
+    assert run_cli(home, "tick", "keys", "infra").returncode == 0
+    second = json.loads(run_cli(home, "kickoff", "next").stdout)
+    lines = second["text"].splitlines()
     home_posix, main_posix = home.resolve().as_posix(), main.resolve().as_posix()
-    assert lines[0] == "The work is merged into the trunk dev. Choose one of these two:", lines
-    assert lines[2:4] == [f"  Folder ({CLOSE_NOTE}): {home_posix}", "  Type: /roadmap:tune"], lines
-    assert lines[5].startswith("Or release and close:"), lines
-    assert lines[6:8] == [f"  Folder ({CLOSE_NOTE}): {main_posix}", "  Type: /roadmap:done"], lines
+    assert second["message"] == 2 and "**Step 2: choose**, each in a clean session in the folder it names" in lines, lines
+    assert (f"- **It looks right:** in `{main_posix}`, type `/roadmap:done`. It asks once, then releases the trunk"
+            " `dev` to `main` (this may deploy your live site).") in lines, lines
+    assert (f"- **It needs changes:** in `{home_posix}`, type `/roadmap:tune` for one more round of fixes."
+            " You then come back to this message.") in lines, lines
 
 
 @needs_git
@@ -10156,10 +10524,30 @@ def test_next_at_merged_names_done(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert run_cli(home, "set", "header", "status=merged").returncode == 0
     brief = _next(home)
     assert brief["next"] == {"command": "/roadmap:done", "folder": posix}
-    assert brief["where"].startswith("Roadmap demo is merged, waiting for your look at dev:")
-    assert brief["todo"][-1] == (f"Look at the result on the trunk dev first. If it needs changes, type"
-                                 f" /roadmap:tune in {posix} instead.")
+    assert brief["where"].startswith("Roadmap demo is merged, waiting for 2 manual tasks:"), brief["where"]
+    # keys and infra are open and ready: they hold the close, so the look waits (message 1's count and prompt)
+    you = rs.you_path(home, "demo").resolve().as_posix()
+    assert brief["todo"][-1] == (
+        f"2 manual tasks need you before you can review it; /roadmap:done waits for them. In a clean Claude session"
+        f" in {posix}, paste: `Read {you} and guide me through the tasks under \"Do now\", one at a time.`"
+    ), brief["todo"]
+    assert not any("Look at the result" in line for line in brief["todo"])
     assert brief["interrupted"] is False and brief["go"] is True and brief["here"] is True
+    # nothing holds: the look, then the release check the question of /roadmap:done lists; never "tick, then done"
+    assert run_cli(home, "tick", "keys").returncode == 0
+    assert _next(home)["where"].startswith("Roadmap demo is merged, waiting for 1 manual task:"), "one: singular"
+    assert run_cli(home, "tick", "infra").returncode == 0
+    assert _next(home)["where"].startswith("Roadmap demo is merged, waiting for your look at dev:"), "no hold"
+    state = rs.load_state(home, "demo")
+    state.gates.append(rs._blank_gate(id="rel", title="Look at the preview", kind="release", owner="user",
+                                      **{"done-when": "the preview reads right"}))
+    rs.save_state(state)
+    brief = _next(home)
+    assert brief["todo"][-2:] == [
+        f"Look at the result on the trunk dev first. If it needs changes, type /roadmap:tune in {posix} instead.",
+        "The question of /roadmap:done lists the checks to confirm: Look at the preview.",
+    ], brief["todo"]
+    assert not any("tick rel" in line for line in brief["todo"])
 
 
 @needs_git
@@ -13772,6 +14160,8 @@ def _you_look(tmp_path: Path, link: str | None, merged: set[str], gate: dict[str
 
 def test_the_task_file_shows_the_link_as_the_first_line_of_the_task(tmp_path: Path) -> None:
     home = tmp_path.resolve().as_posix()
+    (tmp_path / "docs" / "out").mkdir(parents=True)
+    (tmp_path / "docs" / "out" / "report.md").write_text("the report\n", encoding="utf-8")  # the merge brought it
     text = _you_look(tmp_path, "docs/out/report.md", {"api"})
     task = text.split("1. Review the report\n")[1]
     assert task.startswith(f"   - Look at: {home}/docs/out/report.md\n   - Holds:")
@@ -13796,6 +14186,8 @@ def test_the_task_file_says_the_slice_named_no_file(tmp_path: Path) -> None:
 def test_status_and_the_next_brief_carry_the_link(tmp_path: Path) -> None:
     state = _look_state(tmp_path, LOOK_GATE)
     rs.append_log(state, "look-at review: docs/out/report.md")
+    (tmp_path / "docs" / "out").mkdir(parents=True)
+    (tmp_path / "docs" / "out" / "report.md").write_text("the report\n", encoding="utf-8")  # the merge brought it
     items = rs.waiting_on_user(state, {"api": "merged", "ui": "planned"})
     look = items[0]["look_at"]
     assert look == f"{state.header['home']}/docs/out/report.md"
@@ -13807,6 +14199,10 @@ def test_status_and_the_next_brief_carry_the_link(tmp_path: Path) -> None:
     assert unnamed[0]["look_at"] == rs.LOOK_AT_NO_FILE
     payload["waiting_on_user"] = unnamed
     assert "(Look at: the slice named no file; ask in the run's session; steps in" in rs._next_todo(payload, "running", "/h")[0]
+    (tmp_path / "docs" / "out" / "report.md").unlink()
+    payload["waiting_on_user"] = rs.waiting_on_user(state, {"api": "merged", "ui": "planned"})
+    assert (f"(Look at: the link names {look}, which is not there yet; ask in the run's session; steps in"
+            in rs._next_todo(payload, "running", "/h")[0])
 
 
 def test_a_gate_with_its_own_steps_keeps_its_check_line(tmp_path: Path) -> None:
@@ -14306,29 +14702,206 @@ def test_a_take_counts_once_per_conflict_across_go_on_lines(tmp_path: Path, monk
 
 
 def _other_repo_state(tmp_path: Path) -> rs.State:
+    """A gate `peek` made ready by the merge of `reader`, a slice of the repository `svc`, whose home
+    `<tmp_path>/svc-release` holds the page; the Log holds the relative line a lead wrote before links
+    of another repository were recorded under its home."""
+    svc = tmp_path / "svc-release"
+    (svc / "docs" / "out").mkdir(parents=True)
+    (svc / "docs" / "out" / "page.html").write_text("page\n", encoding="utf-8")
     triage = {"slices": [*TRIAGE["slices"], {"id": "reader", "title": "Reader", "lane": "other:svc", "depends_on": [],
                                              "plan_after": "", "size": "M", "lead": "agent"}],
               "gates": [{"id": "peek", "title": "Peek at it", "lane": "manual", "owner": "user", "blocks": ["ui"],
                          "done_when": "it looks right", "kind": "slice", "ready_when": "merged:reader"}]}
     state = rs.init_state("demo", tmp_path / "owner", triage)
     state.repos.append({c: "" for c in rs.REPO_COLUMNS} | {"name": "svc", "path": "/x/svc", "trunk": "release",
-                                                           "home": "/w/svc-release"})
+                                                           "home": svc.as_posix()})
     rs.append_log(state, "look-at peek: docs/out/page.html")
     return state
 
 
 def test_a_link_from_an_other_repo_slice_resolves_against_that_repos_home(tmp_path: Path) -> None:
     state = _other_repo_state(tmp_path)
+    svc = (tmp_path / "svc-release").as_posix()
     gate = rs.gate_row(state, "peek")
     assert gate["ready-when"] == "merged:reader"
-    assert rs.look_at_home(state, gate, "/owner") == "/w/svc-release"
+    assert rs.look_at_home(state, gate, "/owner") == svc
     items = rs.waiting_on_user(state, {"reader": "merged", "api": "planned", "ui": "planned"})
-    assert items[0]["look_at"] == "/w/svc-release/docs/out/page.html"
+    assert items[0]["look_at"] == f"{svc}/docs/out/page.html"
     text = rs.render_you(state, tmp_path, {"reader"})
-    assert "   - Look at: /w/svc-release/docs/out/page.html\n" in text
+    assert f"   - Look at: {svc}/docs/out/page.html\n" in text
     # a gate made ready by a slice of the owning repository keeps the owner's home
     gate["ready-when"] = "merged:api"
     assert rs.look_at_home(state, gate, "/owner") == "/owner"
+
+
+def _two_repo_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+    """An owning repository and the repository `svc` (its home folder holds a space), each with its slice
+    merged into `dev` (`api` wrote `api.txt` into the owner's home, `reader` wrote `reader.txt` into
+    svc's), and one user gate `peek` that waits for both merges."""
+    monkeypatch.setenv("ROADMAP_NO_GH", "1")
+    monkeypatch.setenv("ROADMAP_NO_FETCH", "1")
+    (tmp_path / "own").mkdir()
+    (tmp_path / "svc").mkdir()
+    home = make_repo(tmp_path / "own", trunk="dev")
+    other = make_repo(tmp_path / "svc", trunk="dev", name="svc home")
+    base_api = _merged_worktree(home, tmp_path / "trees" / "own-api", "feature/api", "api")
+    base_reader = _merged_worktree(other, tmp_path / "trees" / "svc-reader", "feature/reader", "reader")
+    triage = {"slices": [*TRIAGE["slices"], {"id": "reader", "title": "Reader", "lane": "other:svc", "depends_on": [],
+                                             "plan_after": "", "size": "M", "lead": "agent"}],
+              "gates": [{"id": "peek", "title": "Peek at it", "lane": "manual", "owner": "user", "blocks": ["ui"],
+                         "done_when": "it looks right", "kind": "slice", "ready_when": "merged:api,reader"}]}
+    state = rs.init_state("demo", home, triage)
+    state.path = home / rs.STATE_DIR / "demo.md"
+    state.repos.append({c: "" for c in rs.REPO_COLUMNS} | {"name": "svc", "path": other.as_posix(), "trunk": "dev",
+                                                           "home": other.resolve().as_posix()})
+    rs.apply_set(state, "slice", "api", ["branch=feature/api", f"base-sha={base_api}"])
+    rs.apply_set(state, "slice", "reader", ["branch=feature/reader", f"base-sha={base_reader}"])
+    rs.save_state(state)
+    return home, other
+
+
+def _lead_link(home: Path, slice_id: str, value: str) -> None:
+    """A done lead report of `slice_id` naming `value` for gate `peek`, recorded as `report` records it."""
+    parsed = rs.parse_lead_report(REPORT.replace("- slice: api", f"- slice: {slice_id}") + f"- look-at: peek {value}\n")
+    assert rs.record_report(home, "lead", parsed, None)
+
+
+def _three_looks(home: Path) -> tuple[str, str, str]:
+    """The gate `peek`'s text at the three places the user reads it: the status payload's gate, the task
+    file's task, and `waiting_on_user`."""
+    payload = rs.gather_status(home, None, None, use_gh=False)
+    status = {g["id"]: g for g in payload["gates"]}["peek"]["look_at"]
+    waiting = {item["id"]: item for item in payload["waiting_on_user"]}["peek"]["look_at"]
+    text = rs.render_you(rs.load_state(home, None), home)
+    found = re.search(r"^   - Look at: (.+)$", text, re.M)
+    return status, found.group(1) if found else "", waiting
+
+
+@needs_git
+@pytest.mark.parametrize("order", ["owning first", "other first"])
+def test_a_gate_on_two_repositories_points_into_the_home_of_the_last_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, order: str,
+) -> None:
+    home, other = _two_repo_world(tmp_path, monkeypatch)
+    links = [("api", "api.txt", home), ("reader", "reader.txt", other)]
+    if order == "other first":
+        links.reverse()
+    for slice_id, value, _ in links:
+        _lead_link(home, slice_id, value)
+    _, value, folder = links[-1]
+    want = f"{folder.resolve().as_posix()}/{value}"
+    assert Path(want).is_file()
+    assert _three_looks(home) == (want, want, want)
+
+
+@needs_git
+def test_a_link_into_a_home_with_a_space_and_a_drive_goes_through_report_and_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home, other = _two_repo_world(tmp_path, monkeypatch)
+    report = tmp_path / "lead.md"
+    report.write_text(REPORT.replace("- slice: api", "- slice: reader") + "- look-at: peek ./reader.txt\n", encoding="utf-8")
+    out = run_cli(home, "report", str(report))
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert json.loads(out.stdout)["look-at"] == [{"gate": "peek", "value": "./reader.txt"}], "the lead's own value"
+    want = f"{other.resolve().as_posix()}/reader.txt"
+    assert " " in want and (os.name != "nt" or re.match(r"^[A-Za-z]:/", want))
+    state = rs.load_state(home, None)
+    assert re.search(rf"look-at peek: {re.escape(want)}$", state.sections["Log"], re.M), state.sections["Log"]
+    assert rs.look_at_links(state) == {"peek": want}
+    assert _three_looks(home) == (want, want, want)
+    # the file leaves that home: all three say so, with the path in view
+    (other / "reader.txt").unlink()
+    missing = f"the link names {want}, which is not there yet; ask in the run's session."
+    assert _three_looks(home) == (missing, missing, missing)
+
+
+def test_an_old_relative_line_of_one_other_repository_still_resolves_against_its_home(tmp_path: Path) -> None:
+    svc = tmp_path / "svc home"
+    (svc / "out").mkdir(parents=True)
+    (svc / "out" / "view.html").write_text("view\n", encoding="utf-8")
+    triage = {"slices": [*TRIAGE["slices"],
+                         {"id": "reader", "title": "Reader", "lane": "other:svc", "depends_on": [], "plan_after": "",
+                          "size": "M", "lead": "agent"},
+                         {"id": "writer", "title": "Writer", "lane": "other:svc", "depends_on": [], "plan_after": "",
+                          "size": "M", "lead": "agent"}],
+              "gates": [{"id": "peek", "title": "Peek at it", "lane": "manual", "owner": "user", "blocks": ["ui"],
+                         "done_when": "it looks right", "kind": "slice", "ready_when": "merged:reader,writer"}]}
+    state = rs.init_state("demo", tmp_path / "owner", triage)
+    state.repos.append({c: "" for c in rs.REPO_COLUMNS} | {"name": "svc", "path": "/x/svc", "trunk": "dev",
+                                                           "home": svc.as_posix()})
+    rs.append_log(state, "look-at peek: out/view.html")  # written before links of another repository were absolute
+    again = rs.parse_state(rs.render_state(state))
+    gate = rs.gate_row(again, "peek")
+    assert rs.look_at_home(again, gate, "/owner") == svc.as_posix()
+    want = f"{svc.as_posix()}/out/view.html"
+    statuses = {"reader": "merged", "writer": "merged", "api": "planned", "ui": "planned"}
+    assert rs.waiting_on_user(again, statuses)[0]["look_at"] == want
+    assert f"   - Look at: {want}\n" in rs.render_you(again, tmp_path, {"reader", "writer"})
+
+
+def test_a_link_whose_file_is_missing_says_so_only_when_the_gate_is_ready(tmp_path: Path) -> None:
+    home = tmp_path.resolve().as_posix()
+    path = f"{home}/docs/out/report.md"
+    missing = f"the link names {path}, which is not there yet; ask in the run's session."
+    # ready and missing: the task file and waiting_on_user say so, with the path in view
+    assert f"   - Look at: {missing}\n" in _you_look(tmp_path, "docs/out/report.md", {"api"})
+    state = _look_state(tmp_path, LOOK_GATE)
+    rs.append_log(state, "look-at review: docs/out/report.md")
+    assert rs.waiting_on_user(state, {"api": "merged", "ui": "planned"})[0]["look_at"] == missing
+    # not ready: the file is not in home by design, the path is shown as it is
+    assert f"   - Look at: {path}\n" in _you_look(tmp_path, "docs/out/report.md", set())
+    # ticked: never said
+    gate = rs._blank_gate(**{**LOOK_GATE, "ticked": "yes"})
+    assert rs.look_at_text(gate, "docs/out/report.md", "ready", home) == path
+    assert rs.look_at_text(gate, path, "ready", home) == path
+    # a URL is never checked
+    assert rs.look_at_text(rs._blank_gate(**LOOK_GATE), "https://example.com/p", "ready", home) == "https://example.com/p"
+    # a link written at intake reads the same: the sentence names the link, never a slice
+    triage = {**TRIAGE, "gates": [{"id": "view", "title": "View it", "lane": "manual", "owner": "user",
+                                   "blocks": ["api"], "done_when": "seen", "kind": "slice", "look_at": "docs/page.html"}]}
+    intake = rs.init_state("demo", tmp_path, triage)
+    page = f"{home}/docs/page.html"
+    assert rs.waiting_on_user(intake, {"api": "planned", "ui": "planned"})[0]["look_at"] == \
+        f"the link names {page}, which is not there yet; ask in the run's session."
+    # the task file's own rule finds `docs/out/report` as `docs/out/report_v2.md`: not missing
+    (tmp_path / "docs" / "out").mkdir(parents=True)
+    (tmp_path / "docs" / "out" / "report_v2.md").write_text("v2\n", encoding="utf-8")
+    assert f"   - Look at: {path[:-3]}\n" in _you_look(tmp_path, "docs/out/report", {"api"})
+    # ready and present
+    (tmp_path / "docs" / "out" / "report.md").write_text("the report\n", encoding="utf-8")
+    assert f"   - Look at: {path}\n" in _you_look(tmp_path, "docs/out/report.md", {"api"})
+    assert rs.waiting_on_user(state, {"api": "merged", "ui": "planned"})[0]["look_at"] == path
+
+
+def test_a_gate_on_two_other_repositories_points_into_the_home_of_the_last_link(tmp_path: Path) -> None:
+    svc, lib = tmp_path / "svc home", tmp_path / "lib home"
+    (svc / "out").mkdir(parents=True)
+    (lib / "out").mkdir(parents=True)
+    (svc / "out" / "view.html").write_text("svc\n", encoding="utf-8")
+    (lib / "out" / "view.html").write_text("lib\n", encoding="utf-8")
+    triage = {"slices": [*TRIAGE["slices"],
+                         {"id": "reader", "title": "Reader", "lane": "other:svc", "depends_on": [], "plan_after": "",
+                          "size": "M", "lead": "agent"},
+                         {"id": "writer", "title": "Writer", "lane": "other:lib", "depends_on": [], "plan_after": "",
+                          "size": "M", "lead": "agent"}],
+              "gates": [{"id": "peek", "title": "Peek at it", "lane": "manual", "owner": "user", "blocks": ["ui"],
+                         "done_when": "it looks right", "kind": "slice", "ready_when": "merged:reader,writer"}]}
+    state = rs.init_state("demo", tmp_path / "owner", triage)
+    for name, folder in (("svc", svc), ("lib", lib)):
+        state.repos.append({c: "" for c in rs.REPO_COLUMNS} | {"name": name, "path": f"/x/{name}", "trunk": "dev",
+                                                               "home": folder.as_posix()})
+    statuses = {"reader": "merged", "writer": "merged", "api": "planned", "ui": "planned"}
+    for first, last, folder in (("reader", "writer", lib), ("writer", "reader", svc)):
+        for slice_id in (first, last):
+            assert rs._record_look_at(state, slice_id, {"look-at": [{"gate": "peek", "value": "./out/view.html"}]})
+        want = f"{folder.as_posix()}/out/view.html"
+        assert rs.waiting_on_user(state, statuses)[0]["look_at"] == want
+        assert f"   - Look at: {want}\n" in rs.render_you(state, tmp_path, {"reader", "writer"})
+    # a repository whose home is not known keeps the line as the lead gave it
+    rs.repo_row(state, "lib")["home"] = ""
+    rs._record_look_at(state, "writer", {"look-at": [{"gate": "peek", "value": "./out/view.html"}]})
+    assert rs.look_at_links(state) == {"peek": "./out/view.html"}
 
 
 @needs_git
@@ -16176,7 +16749,7 @@ def test_brief_prints_each_line_in_order_and_leaves_the_empty_ones_out(
     models = f"models: top={payload['models']['top']} builder={payload['models']['builder']} source=machine"
     # the slices and the gate ready for the user: no go, agent, pause, limit or mark line; no lease: `watcher: none`
     assert rs.brief_text(payload, reads, now=BRIEF_NOW).splitlines() == [
-        "roadmap demo status=running wave=1 trunk=main",
+        "roadmap demo status=running wave=1 trunk=main merged=0/3",
         models,
         'api triaged "Public API"',
         'ui triaged "Dashboard UI"',
@@ -16221,7 +16794,7 @@ def test_brief_prints_each_line_in_order_and_leaves_the_empty_ones_out(
     payload["limit_back"] = {"at": "2026-11-29 09:53", "minutes": 7}
     payload["marks"] = {"smoke-start": "0123abc", "memory-w1": "done"}
     assert rs.brief_text(payload, reads, now=BRIEF_NOW).splitlines() == [
-        "roadmap demo status=running wave=1 trunk=main",
+        "roadmap demo status=running wave=1 trunk=main merged=1/8",
         "go: on (run)",
         models,
         'api building stale age=50m launcher=this "Public API"',
@@ -16253,6 +16826,35 @@ def test_brief_prints_each_line_in_order_and_leaves_the_empty_ones_out(
     assert lines[-1] == f"next: {rs.BRIEF_NEXT['other-session']}, read {reads['other-session']}"
     payload["standing_go"] = {"on": False, "section": None, "since": None, "spoken": False}
     assert not any(line.startswith("go:") for line in rs.brief_text(payload, reads, now=BRIEF_NOW).splitlines())
+
+
+
+@needs_git
+def test_brief_counts_the_merged_slices_on_the_end_of_its_first_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`merged=<n>/<total>`: merged by the git rule the status payload uses (the branch an ancestor of the trunk,
+    its head past base-sha), out of every slice row, parked ones included."""
+    home = _brief_world(tmp_path, monkeypatch)
+    assert rs.brief_of(home, None, use_gh=False).splitlines()[0] == "roadmap demo status=running wave=1 trunk=main merged=0/3"
+    state = rs.load_state(home, None)
+    worktree = tmp_path / "worktrees" / "home-api"
+    base_sha = git(home, "rev-parse", "origin/main")
+    git(home, "worktree", "add", "-q", str(worktree), "-b", "feature/api", "origin/main")
+    rs.apply_set(state, "slice", "api", [f"worktree={worktree.as_posix()}", "branch=feature/api", "lead-id=lead-api",
+                                         f"base-sha={base_sha}"])
+    rs.save_state(state)
+    assert rs.brief_of(home, None, use_gh=False).splitlines()[0].endswith(" merged=0/3"), "a branch alone is not merged"
+    git(worktree, "commit", "-q", "--allow-empty", "-m", "work")
+    git(home, "merge", "-q", "--no-ff", "feature/api", "-m", "merge api")
+    git(home, "push", "-q", "origin", "main:main")
+    lines = rs.brief_of(home, None, use_gh=False).splitlines()
+    assert lines[0] == "roadmap demo status=running wave=1 trunk=main merged=1/3", lines
+    assert not any(line.startswith("api ") for line in lines), "a merged slice has no line of its own"
+    payload = _brief_payload(home)
+    for item in payload["slices"]:
+        item["status"] = "merged"
+    assert rs.brief_text(payload, rs.brief_reads(), now=BRIEF_NOW).splitlines()[0].endswith(" merged=3/3")
 
 
 @needs_git
@@ -16389,7 +16991,7 @@ def test_brief_writes_utf8_bytes_whatever_the_console_code_page(tmp_path: Path, 
     assert out.returncode == 0, out.stdout + out.stderr
     text = out.stdout.decode("utf-8")
     lines = text.splitlines()
-    assert lines[0] == "roadmap demo status=running wave=1 trunk=main"
+    assert lines[0] == "roadmap demo status=running wave=1 trunk=main merged=0/3"
     assert f'api triaged "{title}"' in lines
     assert lines[-1] == f"next: {rs.BRIEF_NEXT['resume']}, read {rs.brief_reads()['resume']}"
     assert text.endswith("\n") and "{" not in text, "plain text, a final newline"
@@ -16465,7 +17067,7 @@ def test_brief_of_a_released_version_state_prints(tmp_path: Path, monkeypatch: p
     rs.write_watch_lease(rs.watch_lease_path(home, "demo"), time.time(), pid=OTHER_WATCHER_PID)
     machine = rs.machine_models()
     assert rs.brief_of(home, None, use_gh=False).splitlines() == [
-        "roadmap demo status=running wave=1 trunk=main",
+        "roadmap demo status=running wave=1 trunk=main merged=0/3",
         f"models: top={machine['top']} builder={machine['builder']} source=machine",
         'api triaged "Public API"',
         'ui triaged "Dashboard UI"',
@@ -19513,3 +20115,1204 @@ def test_takeover_switches_the_standing_go_off(tmp_path: Path, monkeypatch: pyte
         after = _file_log_lines(b / rs.STATE_DIR / "alpha.md")
         added = [line.split(" ", 3)[-1] for line in after[len(before):]]
         assert added == (["go: off", "takeover: from ana-pc to ben-pc"] if go else ["takeover: from ana-pc to ben-pc"])
+
+
+# ---------------------------------------------------------------- after-release tasks: `status:released` (task 2.1)
+
+BEFORE_RELEASED = Path(__file__).resolve().parent / "fixtures" / "before_released" / "outputs.json"
+# the cut of `TRIAGE`, plus an advisory gate that waits for a merge and a release gate: every `ready-when` of before
+BEFORE_RELEASED_TRIAGE: dict[str, Any] = {
+    **TRIAGE,
+    "gates": [
+        *TRIAGE["gates"],
+        {"id": "smoke", "title": "Try the export", "lane": "manual", "owner": "user", "blocks": [],
+         "done_when": "the export opens", "ready_when": "merged:api"},
+        {"id": "look", "title": "Look at the preview", "lane": "manual", "owner": "user", "blocks": [],
+         "done_when": "the preview reads right", "kind": "release"},
+        {"id": "seed", "title": "Seed the sample data", "lane": "manual", "owner": "user", "blocks": ["ui"],
+         "done_when": "the sample rows load", "kind": "slice", "ready_when": "merged:api"},
+    ],
+}
+BEFORE_RELEASED_LOG = "- 2026-01-05 09:00 setup: 3 slices, 5 gates"
+
+
+def _before_released_outputs(tmp_path: Path) -> dict[str, dict[str, str]]:
+    """What a state file without `status:released` gives, at `running` and at `merged`: the status
+    payload, the task file, `brief` and `kickoff next`, with the folders of this run written as
+    `$HOME`, `$TMP`, `<plugin>`, `<data>` and `<python>` (the task file's commands name the last two) so the
+    text compares across machines."""
+    home = make_repo(tmp_path, trunk="dev")
+    state = rs.init_state("demo", home, BEFORE_RELEASED_TRIAGE)
+    state.path = home / rs.STATE_DIR / "demo.md"
+    state.sections["Log"] = BEFORE_RELEASED_LOG
+    rs.save_state(state)
+    data = Path(os.environ["ROADMAP_DATA_DIR"])
+    places = [
+        (data.resolve().as_posix(), "<data>"), (data.as_posix(), "<data>"), (str(data), "<data>"),
+        (Path(sys.executable).as_posix(), "<python>"),
+        (home.resolve().as_posix(), "$HOME"), (str(home.resolve()), "$HOME"), (str(home), "$HOME"),
+        (tmp_path.resolve().as_posix(), "$TMP"), (str(tmp_path.resolve()), "$TMP"), (str(tmp_path), "$TMP"),
+        (rs.PLUGIN_ROOT.as_posix(), "<plugin>"),
+    ]
+
+    def plain(text: str) -> str:
+        for path, name in places:
+            text = text.replace(json.dumps(path)[1:-1], name).replace(path, name)
+        return text.replace("\r\n", "\n")
+
+    outputs: dict[str, dict[str, str]] = {}
+    for status in ("running", "merged"):
+        state = rs.load_state(home, "demo")
+        state.header["status"] = status
+        state.sections["Log"] = BEFORE_RELEASED_LOG
+        rs.save_state(state)
+        git(home, "add", "-A")
+        git(home, "commit", "-q", "-m", f"Roadmap demo {status}")
+        git(home, "push", "-q", "origin", "dev:dev")
+        status_out = run_cli(home, "status")
+        assert status_out.returncode == 0, status_out.stdout + status_out.stderr
+        assert run_cli(home, "you", "render").returncode == 0
+        brief_out = run_cli(home, "brief")
+        next_out = run_cli(home, "kickoff", "next")
+        assert brief_out.returncode == 0 and next_out.returncode == 0, brief_out.stdout + next_out.stdout
+        outputs[status] = {
+            "status": plain(status_out.stdout), "you": plain(_you(home).read_text(encoding="utf-8")),
+            "brief": plain(brief_out.stdout), "next": plain(json.loads(next_out.stdout)["text"]),
+        }
+        git(home, "checkout", "-q", "--", ".")
+    return outputs
+
+
+@needs_git
+def test_a_state_file_from_before_reads_the_same(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """2.1 check "a state file from before reads the same": a file whose gates use only the `ready-when` values of
+    before (empty, `merged:<id>`, the release gate's default) gives, at `running` and at `merged`, the status
+    payload, the task file, `brief` and `kickoff next` byte for byte as the commit before `status:released` gave
+    them. The expected text was written once by that commit's script from this same scenario and frozen. Task 3.1
+    regenerated by design only `next` at both statuses and, in `status`, the new key `close_holds` (both statuses)
+    and `attention.gates` at `merged`, where the open advisory `infra` now holds the close. Task 3.2 regenerated
+    by design only `you` at both statuses (the closing messages' prompt, the part for the session, the release
+    check `look` under "At the review", no "At merged" block) and `brief` at `merged` (its `next:` line)."""
+    monkeypatch.setenv("ROADMAP_NO_GH", "1")
+    monkeypatch.setenv("ROADMAP_NO_FETCH", "1")
+    expected = json.loads(BEFORE_RELEASED.read_text(encoding="utf-8"))
+    outputs = _before_released_outputs(tmp_path)
+    assert sorted(outputs) == sorted(expected) == ["merged", "running"]
+    for status, texts in expected.items():
+        for name, text in texts.items():
+            assert outputs[status][name] == text, (status, name)
+    # 3.1 check "an old state file's open `advisory` task lands in message 1": `infra` (advisory, open, ready) holds
+    # the close beside the slice gate `keys`, and counts as needing attention; the release gate `look` does not hold
+    merged = json.loads(outputs["merged"]["status"])
+    assert merged["close_holds"] == ["keys", "infra"] and merged["attention"]["gates"] == 4, merged["close_holds"]
+    assert outputs["merged"]["next"].startswith(
+        "**Demo is built and merged into the trunk `dev`, and every check passes. 2 manual tasks need you before you"
+        " can review it.**"
+    ), outputs["merged"]["next"]
+    assert json.loads(outputs["running"]["status"])["close_holds"] == [], "only at merged"
+
+
+def test_ready_when_reads_status_released() -> None:
+    """`status:released` is a value of its own: parsed, written back as it came, and named in the help."""
+    assert rs.parse_ready_when("status:released") == ("released", [])
+    assert rs.parse_ready_when(" status:released ") == ("released", [])
+    assert rs.format_ready_when("released", []) == "status:released"
+    assert rs.check_enum("gate", "ready-when", " status:released ") == "status:released"
+    assert rs.format_ready_when(*rs.parse_ready_when("status:merged")) == "status:merged", "the values of before stay"
+    assert rs.format_ready_when(*rs.parse_ready_when("merged:a,b")) == "merged:a,b"
+    with pytest.raises(rs.RoadmapError) as raised:
+        rs.parse_ready_when("status:closed")
+    assert str(raised.value) == (
+        "gate ready-when='status:closed': empty, merged:<id>[,<id>...], status:merged or status:released"
+    )
+
+
+def _after_release_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """`make_state` in a clone on the trunk dev, its advisory gate `infra` moved after the release."""
+    monkeypatch.setenv("ROADMAP_NO_GH", "1")
+    monkeypatch.setenv("ROADMAP_NO_FETCH", "1")
+    home = make_repo(tmp_path, trunk="dev")
+    state = make_state(home)
+    rs.apply_set(state, "gate", "infra", ["ready-when=status:released"])
+    rs.save_state(state)
+    git(home, "add", "-A")
+    git(home, "commit", "-q", "-m", "Roadmap demo")
+    git(home, "push", "-q", "origin", "dev:dev")
+    return home
+
+
+def _with_status(home: Path, status: str) -> rs.State:
+    state = rs.load_state(home, "demo")
+    state.header["status"] = status
+    rs.save_state(state)
+    return state
+
+
+@needs_git
+def test_an_after_release_task_is_never_ready_before_the_close(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """2.1 check: an `advisory` gate with `status:released` waits for "the release" at every status before
+    `released` (the close): it is never in `gates_ready`, never under "Waiting on you" (`waiting_on_user`,
+    `waiting_later`), never announced by `gates ready`, never counted in `kickoff next` and never counted as needing
+    attention. Only at `released` is it ready."""
+    for status in rs.STATUSES:
+        gate = {"id": "ship", "kind": "advisory", "ready-when": "status:released", "ticked": "no"}
+        expected = ("ready", "") if status == "released" else ("waiting", "the release")
+        assert rs.gate_readiness(gate, set(), status, {}) == expected, status
+        assert rs.gate_readiness({**gate, "ticked": "yes"}, set(), status, {}) == ("done", "")
+    home = _after_release_repo(tmp_path, monkeypatch)
+    for status in ("running", "merged", "tuning"):
+        _with_status(home, status)
+        payload = rs.gather_status(home, None, None, use_gh=False)
+        infra = next(g for g in payload["gates"] if g["id"] == "infra")
+        assert (infra["state"], infra["waits_for"], infra["look_at"]) == ("waiting", "the release", ""), status
+        assert "infra" not in payload["gates_ready"] and "keys" in payload["gates_ready"], status
+        assert all(item["id"] != "infra" for item in payload["waiting_on_user"] + payload["waiting_later"])
+        assert payload["attention"]["gates"] == 1, "keys alone: an after-release task needs no attention yet"
+        out = run_cli(home, "gates", "ready")
+        assert out.returncode == 0, out.stdout + out.stderr
+        assert "infra" not in out.stdout and "Infra repo trunk" not in out.stdout, status
+        text = json.loads(run_cli(home, "kickoff", "next").stdout)["text"]
+        assert "1 manual task need" in text and "Infra repo trunk" not in text, status
+        assert "infra" not in run_cli(home, "brief").stdout
+        git(home, "checkout", "-q", "--", ".")
+    _with_status(home, "released")
+    payload = rs.gather_status(home, None, None, use_gh=False)
+    infra = next(g for g in payload["gates"] if g["id"] == "infra")
+    assert (infra["state"], infra["waits_for"]) == ("ready", "") and "infra" in payload["gates_ready"]
+    assert infra["look_at"] == "", "no slice makes it ready: nothing to look at"
+    assert payload["attention"]["gates"] == 1, "the count of before: kinds slice and release only"
+
+
+@needs_git
+def test_an_after_release_task_ticked_early_says_so(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A tick before the close is allowed, as for any waiting gate, and the Log says what it waited for."""
+    home = _after_release_repo(tmp_path, monkeypatch)
+    _with_status(home, "merged")
+    assert run_cli(home, "tick", "infra").returncode == 0
+    assert rs.load_state(home, "demo").sections["Log"].splitlines()[-1].endswith(
+        "gate infra ticked before it was ready (waits for the release)"
+    )
+
+
+@needs_git
+def test_the_task_file_keeps_an_after_release_task_under_later(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The task file lists an after-release task under "Later", with the release as what it waits for, at every
+    status before the close; it names nothing to look at. The other tasks keep their place and words."""
+    home = _after_release_repo(tmp_path, monkeypatch)
+    for status in ("running", "merged", "tuning"):
+        state = _with_status(home, status)
+        text = rs.render_you(state, home, set())
+        later = text.split("### Later", 1)[1].split("\n## ", 1)[0]
+        do_now = text.split("### Do now", 1)[1].split("### Later", 1)[0]
+        assert "Infra repo trunk" in later and "Infra repo trunk" not in do_now, status
+        assert "   - Waits for: the release. Do it after `/roadmap:done`.\n" in later
+        assert "Look at:" not in later and "Do it once that is in." not in later
+        assert "1. Second API key" in do_now and "   - Then type, from" in later, "the tick lines are unchanged"
+    state = _with_status(home, "released")
+    text = rs.render_you(state, home, set())
+    assert "### Later" not in text and "2. Infra repo trunk" in text.split("### Do now", 1)[1]
+
+
+def _hand_edited(tmp_path: Path, gate: str, kind: str) -> str:
+    state = make_state(tmp_path)
+    text = state.path.read_text(encoding="utf-8")
+    return _set_cell(_set_cell(text, gate, "kind", kind), gate, "ready-when", "status:released")
+
+
+def test_a_release_task_refuses_the_new_value(tmp_path: Path) -> None:
+    """2.1 check: a `release` gate may not wait for `status:released`, nor may a `slice` gate. The refusal holds
+    where a gate is written (init and `slices add` through the cut check, tune's gate additions, `set gate`) and
+    where a file is read, so a hand-edited file is refused too."""
+    release = "is kind release and waits for status:released: a release gate is the look at the result before the release"
+    slice_ = "is kind slice and waits for status:released: a slice gate holds slices the run builds before the release"
+    for kind, words, blocks in (("release", release, []), ("slice", slice_, ["api"])):
+        triage = {**TRIAGE, "gates": [{"id": "ship", "title": "Ship it", "kind": kind, "blocks": blocks,
+                                       "done_when": "it is out", "ready_when": "status:released"}]}
+        with pytest.raises(rs.RoadmapError) as raised:
+            rs.init_state("demo", tmp_path, triage)
+        assert str(raised.value).startswith(f"gate ship {words}"), str(raised.value)
+        with pytest.raises(rs.RoadmapError) as raised:
+            rs.parse_state(_hand_edited(tmp_path / kind, "infra", kind), "demo.md")
+        assert str(raised.value).startswith(f"demo.md: gate infra {words}"), str(raised.value)
+    state = make_state(tmp_path / "set")
+    with pytest.raises(rs.RoadmapError) as raised:
+        rs.apply_set(state, "gate", "keys", ["ready-when=status:released"])
+    assert slice_ in str(raised.value) and "use kind=advisory with no blocks" in str(raised.value)
+    assert rs.gate_row(state, "keys")["ready-when"] == "", "a refusal leaves the row as it was"
+    rs.apply_set(state, "gate", "infra", ["ready-when=status:released"])
+    for kind, words in (("release", release), ("slice", slice_)):
+        with pytest.raises(rs.RoadmapError) as raised:
+            rs.apply_set(state, "gate", "infra", [f"kind={kind}"])
+        assert words in str(raised.value)
+    assert rs.gate_row(state, "infra")["kind"] == "advisory"
+    look = {"id": "look", "title": "Look at it", "kind": "release", "done_when": "it reads right",
+            "ready_when": "status:released"}
+    intake = _intake_state(tmp_path / "intake")
+    with pytest.raises(rs.RoadmapError) as raised:
+        rs.slices_add(intake, {"slices": [dict(NEW_SLICE)], "gates": [look]})
+    assert release in str(raised.value) and all(g["id"] != "look" for g in intake.gates)
+    state.header["status"] = "merged"
+    with pytest.raises(rs.RoadmapError) as raised:
+        rs.tune_add(state, [dict(TUNE_ITEM)], MERGED, [look])
+    assert release in str(raised.value)
+    assert all(g["id"] != "look" for g in state.gates) and state.header["status"] == "merged"
+
+
+@needs_git
+def test_gates_later_through_the_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`gates later <id>` moves an open advisory gate after the release, writes one Log line that keeps the value it
+    had and rewrites the task file; a second call moves nothing and writes nothing. An unknown id, a ticked gate,
+    a slice or release gate and a call without an id are refused, the file unchanged."""
+    monkeypatch.setenv("ROADMAP_NO_GH", "1")
+    monkeypatch.setenv("ROADMAP_NO_FETCH", "1")
+    home = make_repo(tmp_path, trunk="dev")
+    state = make_state(home)
+    state.gates.append(rs._blank_gate(id="smoke", title="Try the export", **{"done-when": "it opens",
+                                                                              "ready-when": "merged:api"}))
+    state.gates.append(rs._blank_gate(id="look", title="Look at it", kind="release", **{"done-when": "it reads right"}))
+    state.gates.append(rs._blank_gate(id="old", title="Old task", ticked="yes"))
+    rs.save_state(state)
+    rs.you_write(state, home, set())
+    out = run_cli(home, "gates", "later", "infra")
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert json.loads(out.stdout) == {"id": "infra", "ready_when": "status:released", "was": "", "moved": True}
+    state = rs.load_state(home, "demo")
+    assert rs.gate_row(state, "infra")["ready-when"] == "status:released"
+    log = state.sections["Log"].splitlines()
+    assert re.fullmatch(r"- \d{4}-\d{2}-\d{2} \d{2}:\d{2} gate infra later: after the release \(ready-when was empty\)",
+                        log[-1]), log[-1]
+    you = _you(home).read_text(encoding="utf-8")
+    assert "Infra repo trunk" in you.split("### Later", 1)[1] and "Waits for: the release." in you
+    out = run_cli(home, "gates", "later", "smoke")
+    assert json.loads(out.stdout) == {"id": "smoke", "ready_when": "status:released", "was": "merged:api", "moved": True}
+    assert rs.load_state(home, "demo").sections["Log"].endswith("gate smoke later: after the release (ready-when was merged:api)")
+    written = (home / rs.STATE_DIR / "demo.md").read_bytes()
+    out = run_cli(home, "gates", "later", "infra")
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert json.loads(out.stdout) == {"id": "infra", "ready_when": "status:released", "was": "status:released",
+                                      "moved": False}
+    assert (home / rs.STATE_DIR / "demo.md").read_bytes() == written, "already after the release: nothing written"
+    refusals = {
+        ("nope",): "no gate 'nope'",
+        ("old",): "gates later old: the gate is ticked; only an open gate moves after the release",
+        ("keys",): "gates later keys: the gate is kind slice; only an advisory gate moves after the release",
+        ("look",): "gates later look: the gate is kind release; only an advisory gate moves after the release",
+        (): "gates later takes one gate id; auto-tick and ready take none",
+    }
+    for args, words in refusals.items():
+        out = run_cli(home, "gates", "later", *args)
+        assert out.returncode == 1, (args, out.stdout)
+        assert json.loads(out.stdout)["error"].startswith(words), (args, out.stdout)
+        assert (home / rs.STATE_DIR / "demo.md").read_bytes() == written, args
+    out = run_cli(home, "gates", "auto-tick", "infra")
+    assert out.returncode == 1 and "auto-tick and ready take none" in out.stdout
+
+
+@needs_git
+def test_manifest_refuses_a_handoff_that_names_an_after_release_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A gate a handoff names becomes a slice gate, which may not wait for the release: the manifest stops with
+    the slice and the gate named, the file unchanged. Without that name, the Pre-flight checklist says the gate
+    comes after the release."""
+    home, _other, state = _two_repo_state(tmp_path, monkeypatch, reader_deps=())
+    state.gates.append(rs._blank_gate(id="ship", title="Ship it", **{"done-when": "it is out",
+                                                                       "ready-when": "status:released"}))
+    rs.save_state(state)
+    _plan_and_commit(home, state, "reader", repo="oth", gates="ship")
+    _plan_and_commit(home, state, "api")
+    _plan_and_commit(home, state, "ui")
+    written = state.path.read_bytes()
+    out = run_cli(home, "manifest")
+    assert out.returncode == 1, out.stdout
+    assert json.loads(out.stdout)["error"] == (
+        "slice reader: handoff names gate ship, which waits for status:released: a slice cannot wait for a task"
+        " after the release; drop ship from the handoff's gates, or give the gate another ready-when"
+        " (set gate ship ready-when=<value>)"
+    )
+    assert state.path.read_bytes() == written
+    _plan_and_commit(home, state, "reader", repo="oth")
+    out = run_cli(home, "manifest")
+    assert out.returncode == 0, out.stdout + out.stderr
+    state = rs.load_state(home, None)
+    assert rs.gate_row(state, "ship")["kind"] == "advisory"
+    assert state.sections["Pre-flight checklist"].splitlines() == [
+        "- [ ] ship (user) blocks: none, after the release — done when: it is out"
+    ]
+
+
+# ---------------------------------------------------------------- TODOS.md follow-up and later sections (task 2.2)
+
+DEPLOY_BODY = [
+    "  - When: Saturday, 09:30 to 15:00.", "  - Do this:", "    1. Run the deploy script.",
+    "    2. Recompute the past evenings.", "  - Done when: the first run is logged",
+]
+RESCORE_BODY = ["  - Done when: the grades match the new rubric"]
+
+
+def _after_release_gates(state: rs.State) -> rs.State:
+    """Two after-release tasks, one with a when and steps, one with a done-when only, beside an advisory task due
+    before the review and the slice gate of `TRIAGE`."""
+    state.gates += [
+        rs._blank_gate(id="deploy-job", title="Deploy the nightly job",
+                       kickoff="When: Saturday, 09:30 to 15:00; Run the deploy script; Recompute the past evenings",
+                       **{"done-when": "the first run is logged", "ready-when": "status:released"}),
+        rs._blank_gate(id="early", title="Warm the cache", **{"done-when": "it is warm", "ready-when": "status:merged"}),
+        rs._blank_gate(id="rescore", title="Re-score the grades",
+                       **{"done-when": "the grades match the new rubric", "ready-when": "status:released"}),
+    ]
+    return state
+
+
+def _todo_home(tmp_path: Path) -> tuple[Path, rs.State]:
+    home = make_repo(tmp_path)
+    state = _after_release_gates(make_state(home))
+    rs.save_state(state)
+    return home, state
+
+
+def test_follow_up_items_are_the_after_release_tasks_with_the_task_files_steps(tmp_path: Path) -> None:
+    """Ruling 2: every advisory gate waiting for `status:released`, ticked or not, in the Gates section's order; its
+    steps are the task file's (`_you_steps`), the `When:` step first, the done-when last; a gate whose steps only
+    restate the done-when has the done-when line alone. The task file renders the same steps."""
+    state = _after_release_gates(make_state(tmp_path))
+    rs.gate_row(state, "rescore")["ticked"] = "yes"
+    items = rs.follow_up_items(state)
+    assert items == [
+        {"id": "deploy-job", "title": "Deploy the nightly job", "ticked": False, "body": DEPLOY_BODY},
+        {"id": "rescore", "title": "Re-score the grades", "ticked": True, "body": RESCORE_BODY},
+    ]
+    you = rs.render_you(state, tmp_path, set())
+    assert "1. When: Saturday, 09:30 to 15:00." in you and "2. Run the deploy script." in you
+
+
+def test_todo_sync_writes_both_sections_after_the_roadmap_section() -> None:
+    """New sections stand after `## Roadmap <slug>`, the later one after the follow-up one; every other line stays."""
+    text = "# TODOS\n\n## Roadmap demo\n- [x] Public API (roadmap demo: api)\n\n## Mine\n- [ ] Paint the shed\n"
+    follow = [{"id": "deploy-job", "title": "Deploy the nightly job", "ticked": False, "body": DEPLOY_BODY}]
+    later = [{"id": "later-api-1", "title": "Cache the token list", "ticked": False, "body": []}]
+    new, result = rs.todo_sync(text, "demo", follow, later)
+    assert new == (
+        "# TODOS\n\n## Roadmap demo\n- [x] Public API (roadmap demo: api)\n\n"
+        "## Roadmap demo: follow-up\n- [ ] Deploy the nightly job (roadmap demo: deploy-job)\n"
+        + "".join(line + "\n" for line in DEPLOY_BODY)
+        + "\n## Roadmap demo: later\n- [ ] Cache the token list (roadmap demo: later-api-1)\n"
+        "\n## Mine\n- [ ] Paint the shed\n"
+    )
+    assert result == {"added": ["deploy-job", "later-api-1"], "changed": [], "kept": []}
+    # without `## Roadmap demo`, at the end; an empty list writes no heading
+    assert rs.todo_sync("- [ ] Mine\n", "demo", follow, [])[0] == (
+        "- [ ] Mine\n\n## Roadmap demo: follow-up\n- [ ] Deploy the nightly job (roadmap demo: deploy-job)\n"
+        + "".join(line + "\n" for line in DEPLOY_BODY)
+    )
+    same, nothing = rs.todo_sync("- [ ] Mine", "demo", [], [])
+    assert same == "- [ ] Mine" and nothing == {"added": [], "changed": [], "kept": []}
+
+
+def test_todo_sync_a_second_run_adds_nothing() -> None:
+    follow = [{"id": "deploy-job", "title": "Deploy the nightly job", "ticked": False, "body": DEPLOY_BODY}]
+    later = [{"id": "later-run-1", "title": "Pin the font", "ticked": False, "body": []}]
+    once, _ = rs.todo_sync("", "demo", follow, later)
+    twice, result = rs.todo_sync(once, "demo", follow, later)
+    assert twice is once and result == {"added": [], "changed": [], "kept": ["deploy-job", "later-run-1"]}
+    # a later item whose marker stands keeps its text, whatever the file says now
+    edited = once.replace("Pin the font", "Pin the heading font")
+    again, result = rs.todo_sync(edited, "demo", follow, [{**later[0], "title": "Something else"}])
+    assert again is edited and result["kept"] == ["deploy-job", "later-run-1"]
+
+
+def test_todo_sync_keeps_a_line_the_user_added() -> None:
+    """Lines without this roadmap's marker stay where they stand, blank lines and a sub-heading included; a new item
+    goes last in its section, after them; an item the user moved elsewhere is found there and kept in place."""
+    text = (
+        "## Roadmap demo: follow-up\n- [ ] Ask the vendor first\n- [ ] Deploy the nightly job (roadmap demo: deploy-job)\n"
+        + "".join(line + "\n" for line in DEPLOY_BODY)
+        + "\n### Notes\nCall before noon.\n\n## Roadmap demo: later\n- [ ] Pin the font (roadmap demo: later-run-1)\n"
+        "- [ ] My own idea\n\n## Done\n- [x] Re-score the grades (roadmap demo: rescore)\n  - Done when: by hand\n"
+    )
+    follow = [
+        {"id": "deploy-job", "title": "Deploy the nightly job", "ticked": False, "body": DEPLOY_BODY},
+        {"id": "rescore", "title": "Re-score the grades", "ticked": True, "body": RESCORE_BODY},
+        {"id": "purge", "title": "Purge the old cache", "ticked": False, "body": ["  - Done when: it is empty"]},
+    ]
+    later = [{"id": "later-run-1", "title": "Pin the font", "ticked": False, "body": []},
+             {"id": "later-run-2", "title": "Drop the old flag", "ticked": False, "body": []}]
+    new, result = rs.todo_sync(text, "demo", follow, later)
+    assert new == (
+        "## Roadmap demo: follow-up\n- [ ] Ask the vendor first\n- [ ] Deploy the nightly job (roadmap demo: deploy-job)\n"
+        + "".join(line + "\n" for line in DEPLOY_BODY)
+        + "\n### Notes\nCall before noon.\n- [ ] Purge the old cache (roadmap demo: purge)\n  - Done when: it is empty\n"
+        "\n## Roadmap demo: later\n- [ ] Pin the font (roadmap demo: later-run-1)\n- [ ] My own idea\n"
+        "- [ ] Drop the old flag (roadmap demo: later-run-2)\n"
+        "\n## Done\n- [x] Re-score the grades (roadmap demo: rescore)\n  - Done when: the grades match the new rubric\n"
+    )
+    assert result == {"added": ["purge", "later-run-2"], "changed": ["rescore"], "kept": ["deploy-job", "later-run-1"]}
+
+
+def test_todo_sync_keeps_a_tick_the_user_made() -> None:
+    """A line the user ticked stays ticked while its task is open, its steps still rewritten when they changed; a
+    task ticked in the state file ticks its open line; nothing is ever unticked."""
+    text = ("## Roadmap demo: follow-up\n- [x] Deploy the nightly job (roadmap demo: deploy-job)\n  - Done when: old\n"
+            "- [ ] Re-score the grades (roadmap demo: rescore)\n" + "".join(line + "\n" for line in RESCORE_BODY))
+    follow = [{"id": "deploy-job", "title": "Deploy the nightly job", "ticked": False, "body": DEPLOY_BODY},
+              {"id": "rescore", "title": "Re-score the grades", "ticked": True, "body": RESCORE_BODY}]
+    new, result = rs.todo_sync(text, "demo", follow, None)
+    assert new == ("## Roadmap demo: follow-up\n- [x] Deploy the nightly job (roadmap demo: deploy-job)\n"
+                   + "".join(line + "\n" for line in DEPLOY_BODY)
+                   + "- [x] Re-score the grades (roadmap demo: rescore)\n" + "".join(line + "\n" for line in RESCORE_BODY))
+    assert result == {"added": [], "changed": ["deploy-job", "rescore"], "kept": []}
+    assert rs.todo_sync(new, "demo", follow, None)[0] is new
+
+
+def test_todo_sync_lines_under_an_item_are_the_deeper_indented_ones() -> None:
+    """The lines under an item run to the first blank line or line no deeper than the item: an item the user nested
+    in a list of their own takes its body at its own depth, and the user's next sibling item is left alone."""
+    text = "- [ ] Release week\n  - [ ] Deploy the nightly job (roadmap demo: deploy-job)\n    - Done when: old\n  - [ ] Mine\n"
+    follow = [{"id": "deploy-job", "title": "Deploy the nightly job", "ticked": False, "body": RESCORE_BODY}]
+    new, _ = rs.todo_sync(text, "demo", follow, None)
+    assert new == ("- [ ] Release week\n  - [ ] Deploy the nightly job (roadmap demo: deploy-job)\n"
+                   "    - Done when: the grades match the new rubric\n  - [ ] Mine\n")
+
+
+def test_todo_sync_headings_and_markers_never_meet_another_readers() -> None:
+    """Ruling 5. `todo_add` finds `## Roadmap <slug>` by exact match and ends it at the next heading, so it adds
+    before the follow-up section; a slug that is a prefix of another, or ends in `later`, never takes the other's
+    section; `todo_tick` ticks a slice's marker only, never a later id built from that slice's id. A gate id is
+    never a slice id: the state file refuses an id twice."""
+    text = "## Roadmap alpha\n- [ ] Public API (roadmap alpha: api)\n\n## Roadmap alpha-later\n- [ ] B (roadmap alpha-later: b)\n"
+    later = [{"id": "later-api-1", "title": "Cache the token list", "ticked": False, "body": []}]
+    follow = [{"id": "ship", "title": "Ship it", "ticked": False, "body": []}]
+    new, _ = rs.todo_sync(text, "alpha", follow, later)
+    assert new == ("## Roadmap alpha\n- [ ] Public API (roadmap alpha: api)\n\n## Roadmap alpha: follow-up\n"
+                   "- [ ] Ship it (roadmap alpha: ship)\n\n## Roadmap alpha: later\n"
+                   "- [ ] Cache the token list (roadmap alpha: later-api-1)\n\n## Roadmap alpha-later\n"
+                   "- [ ] B (roadmap alpha-later: b)\n")
+    # the other slug's sync takes its own heading only, and leaves alpha's sections alone
+    other, _ = rs.todo_sync(new, "alpha-later", follow, None)
+    assert other == new + "\n## Roadmap alpha-later: follow-up\n- [ ] Ship it (roadmap alpha-later: ship)\n"
+    added, _ = rs.todo_add(other, "alpha", [{"id": "ui", "title": "Dashboard UI", "todo_new": True}])
+    assert added.splitlines()[:3] == ["## Roadmap alpha", "- [ ] Public API (roadmap alpha: api)",
+                                      "- [ ] Dashboard UI (roadmap alpha: ui)"]
+    ticked, numbers = rs.todo_tick(added, "alpha", "api")
+    assert numbers == [2] and "- [ ] Cache the token list (roadmap alpha: later-api-1)" in ticked
+    assert rs.todo_tick(added, "alpha", "ship")[1] == [6]  # `todo tick` takes slice ids only (`slice_row`)
+    assert rs.todo_heading("alpha", "later") != "## Roadmap alpha-later"
+
+
+def test_parse_later_items_ids_and_refusals(tmp_path: Path) -> None:
+    """Ruling 3: `later-<source>-<n>` per source in file order, the round from tune round 1 on; blank lines are
+    skipped; a line of another shape, an unknown slice id, an empty text or an id a slice or gate holds refuses
+    the whole list, naming the line."""
+    state = make_state(tmp_path)
+    items = rs.parse_later_items("api: Cache the token list\n\nrun: Pin the font\napi:  Drop the old flag \n", state)
+    assert [(i["id"], i["title"]) for i in items] == [
+        ("later-api-1", "Cache the token list"), ("later-run-1", "Pin the font"), ("later-api-2", "Drop the old flag"),
+    ]
+    state.header["tune-round"] = "2"
+    assert [i["id"] for i in rs.parse_later_items("run: Pin the font\nui: Wider chart\n", state)] == [
+        "later-run-r2-1", "later-ui-r2-1",
+    ]
+    state.header["tune-round"] = "0"
+    for text, words in (
+        ("api: ok\nno colon here\n", "--later-from line 2 is not `<source>: <text>`: 'no colon here'"),
+        ("- api: ok\n", "--later-from line 1: '- api' is not a slice id of this roadmap nor `run`"),
+        (" api: ok\n", "--later-from line 1 is not `<source>: <text>`"),
+        ("ghost: ok\n", "--later-from line 1: 'ghost' is not a slice id"),
+        ("api:    \n", "--later-from line 1 has an empty text"),
+        ("api: one\n  and its second line\n", "--later-from line 2 is not `<source>: <text>`"),
+    ):
+        with pytest.raises(rs.RoadmapError) as caught:
+            rs.parse_later_items(text, state)
+        assert str(caught.value).startswith(words), (text, str(caught.value))
+    state.slices.append(rs._blank_slice(id="later-ui-1", title="Odd name"))
+    with pytest.raises(rs.RoadmapError, match="its id later-ui-1 is the id of a slice or gate"):
+        rs.parse_later_items("ui: Wider chart\n", state)
+
+
+@needs_git
+@pytest.mark.parametrize("ending", [b"\r\n", b"\n"], ids=["crlf", "lf"])
+def test_cli_todo_sync_keeps_crlf_and_lf(tmp_path: Path, ending: bytes) -> None:
+    home, _state = _todo_home(tmp_path)
+    (home / "TODOS.md").write_bytes(b"# TODOS" + ending + b"- [ ] Mine" + ending)
+    later = tmp_path / "later.txt"
+    later.write_text("api: Cache the token list\n", encoding="utf-8")
+    out = run_cli(home, "todo", "sync", "--later-from", str(later))
+    assert out.returncode == 0, out.stdout
+    assert json.loads(out.stdout) == {"path": (home / "TODOS.md").as_posix(), "added": ["deploy-job", "rescore", "later-api-1"],
+                                      "changed": [], "kept": [], "written": True}
+    raw = (home / "TODOS.md").read_bytes()
+    assert raw.count(b"\n") == raw.count(ending) == 15
+    assert raw.startswith(b"# TODOS" + ending + b"- [ ] Mine" + ending + ending + b"## Roadmap demo: follow-up" + ending)
+    assert "todo sync: 3 added, 0 changed" in rs.load_state(home, None).sections["Log"]
+
+
+@needs_git
+def test_cli_todo_sync_a_missing_todos_md(tmp_path: Path) -> None:
+    """No after-release task and no --later-from: no file is created and the state file is not written. With an
+    item, the file is created, and `tail paths` then names it among the commit's paths."""
+    home = make_repo(tmp_path)
+    state = make_state(home)
+    written = state.path.read_bytes()
+    out = run_cli(home, "todo", "sync")
+    assert json.loads(out.stdout) == {"path": (home / "TODOS.md").as_posix(), "added": [], "changed": [], "kept": [],
+                                      "written": False}
+    assert not (home / "TODOS.md").exists() and state.path.read_bytes() == written
+    empty = tmp_path / "later.txt"
+    empty.write_text("\n", encoding="utf-8")
+    assert json.loads(run_cli(home, "todo", "sync", "--later-from", str(empty)).stdout)["written"] is False
+    assert not (home / "TODOS.md").exists()
+    assert "TODOS.md" not in run_cli(home, "tail", "paths").stdout.split('"paths"')[1].split("]")[0]
+    _after_release_gates(state)
+    rs.save_state(state)
+    assert json.loads(run_cli(home, "todo", "sync").stdout)["added"] == ["deploy-job", "rescore"]
+    assert (home / "TODOS.md").read_text(encoding="utf-8").startswith("## Roadmap demo: follow-up\n")
+    assert "TODOS.md" in json.loads(run_cli(home, "tail", "paths").stdout)["paths"]
+
+
+@needs_git
+def test_cli_todo_sync_leaves_todos_md_alone_without_after_release_tasks(tmp_path: Path) -> None:
+    """A state file with no after-release task and no --later-from leaves TODOS.md byte for byte, even one with
+    no final newline, CRLF and a section of this roadmap."""
+    home = make_repo(tmp_path)
+    state = make_state(home)
+    before = b"## Roadmap demo\r\n- [ ] Public API (roadmap demo: api)\r\n\r\n## Roadmap demo: later\r\n- [ ] x"
+    (home / "TODOS.md").write_bytes(before)
+    written = state.path.read_bytes()
+    assert json.loads(run_cli(home, "todo", "sync").stdout)["written"] is False
+    assert (home / "TODOS.md").read_bytes() == before and state.path.read_bytes() == written
+
+
+@needs_git
+def test_cli_todo_sync_a_tune_rounds_second_tail(tmp_path: Path) -> None:
+    """The second tail adds the new round's items after the first's, and changes nothing else; a `run` item of
+    the new round is not taken for the first round's."""
+    home, state = _todo_home(tmp_path)
+    (home / "TODOS.md").write_text("- [ ] Mine\n", encoding="utf-8")
+    first = tmp_path / "later-1.txt"
+    first.write_text("api: Cache the token list\nrun: Pin the font\n", encoding="utf-8")
+    assert json.loads(run_cli(home, "todo", "sync", "--later-from", str(first)).stdout)["written"] is True
+    assert json.loads(run_cli(home, "todo", "sync", "--later-from", str(first)).stdout)["written"] is False  # re-entry
+    after_first = (home / "TODOS.md").read_text(encoding="utf-8")
+    state = rs.load_state(home, None)
+    state.header["tune-round"] = "1"
+    state.gates.append(rs._blank_gate(id="purge", title="Purge the old cache",
+                                      **{"done-when": "it is empty", "ready-when": "status:released"}))
+    rs.save_state(state)
+    second = tmp_path / "later-2.txt"
+    second.write_text("run: Shorten the legend\nui: Wider chart\n", encoding="utf-8")
+    out = json.loads(run_cli(home, "todo", "sync", "--later-from", str(second)).stdout)
+    assert out["added"] == ["purge", "later-run-r1-1", "later-ui-r1-1"] and out["changed"] == []
+    lines = after_first.splitlines()
+    at_later = lines.index("## Roadmap demo: later")
+    expected = [
+        *lines[:at_later - 1], "- [ ] Purge the old cache (roadmap demo: purge)", "  - Done when: it is empty",
+        *lines[at_later - 1:], "- [ ] Shorten the legend (roadmap demo: later-run-r1-1)",
+        "- [ ] Wider chart (roadmap demo: later-ui-r1-1)",
+    ]
+    assert (home / "TODOS.md").read_text(encoding="utf-8").splitlines() == expected
+
+
+@needs_git
+def test_cli_todo_sync_an_earlier_tails_item_written_again_is_a_new_item(tmp_path: Path) -> None:
+    """By design: ids count within one tail's file, so the same text in a second round's file is a new item with a
+    new id, and stands twice. The tail writes only what its own run or round left over."""
+    home, _state = _todo_home(tmp_path)
+    later = tmp_path / "later.txt"
+    later.write_text("run: Pin the font\n", encoding="utf-8")
+    assert json.loads(run_cli(home, "todo", "sync", "--later-from", str(later)).stdout)["added"][-1] == "later-run-1"
+    state = rs.load_state(home, None)
+    state.header["tune-round"] = "1"
+    rs.save_state(state)
+    out = json.loads(run_cli(home, "todo", "sync", "--later-from", str(later)).stdout)
+    assert out["added"] == ["later-run-r1-1"]
+    lines = (home / "TODOS.md").read_text(encoding="utf-8").splitlines()
+    assert lines[-2:] == ["- [ ] Pin the font (roadmap demo: later-run-1)", "- [ ] Pin the font (roadmap demo: later-run-r1-1)"]
+
+
+def test_todo_sync_uses_a_section_that_holds_only_unmarked_lines() -> None:
+    """A `: later` section holding only tune's unmarked lines, and a `: follow-up` section holding only a user's
+    line, are found and used: their lines kept, the marked items added after them, no second heading. An old
+    `## Roadmap <slug> follow-ups` section is left exactly as it is."""
+    text = (
+        "## Roadmap demo follow-ups\n- [ ] Old request\n\n## Roadmap demo: follow-up\n- [ ] Call the vendor\n"
+        "\n## Roadmap demo: later\n- [ ] Make the legend bigger\n- [ ] Add a dark theme\n"
+    )
+    follow = [{"id": "rescore", "title": "Re-score the grades", "ticked": False, "body": RESCORE_BODY}]
+    later = [{"id": "later-run-1", "title": "Pin the font", "ticked": False, "body": []}]
+    new, result = rs.todo_sync(text, "demo", follow, later)
+    assert new == (
+        "## Roadmap demo follow-ups\n- [ ] Old request\n\n## Roadmap demo: follow-up\n- [ ] Call the vendor\n"
+        "- [ ] Re-score the grades (roadmap demo: rescore)\n  - Done when: the grades match the new rubric\n"
+        "\n## Roadmap demo: later\n- [ ] Make the legend bigger\n- [ ] Add a dark theme\n"
+        "- [ ] Pin the font (roadmap demo: later-run-1)\n"
+    )
+    assert result["added"] == ["rescore", "later-run-1"]
+    old = "## Roadmap demo follow-ups\n- [ ] Old request\n"
+    assert rs.todo_sync(old, "demo", [], [])[0] is old
+
+
+@needs_git
+def test_cli_todo_sync_refusals_write_nothing(tmp_path: Path) -> None:
+    home, state = _todo_home(tmp_path)
+    (home / "TODOS.md").write_bytes(b"- [ ] Mine\n")
+    written = state.path.read_bytes()
+    bad = tmp_path / "later.txt"
+    bad.write_text("api: fine\nghost: unknown\n", encoding="utf-8")
+    for args, words in (
+        (("sync", "--later-from", str(bad)), "--later-from line 2: 'ghost' is not a slice id"),
+        (("sync", "api"), "todo sync takes no slice id"),
+        (("tick", "api", "--later-from", str(bad)), "todo tick takes no --later-from"),
+        (("sync", "--later-from", str(tmp_path / "absent.txt")), "[Errno 2]"),
+    ):
+        out = run_cli(home, "todo", *args)
+        assert out.returncode == 1 and json.loads(out.stdout)["error"].startswith(words), (args, out.stdout)
+        assert (home / "TODOS.md").read_bytes() == b"- [ ] Mine\n" and state.path.read_bytes() == written
+
+
+# ---------------------------------------------------------------- short gate titles, steps from the triage (task 2.3)
+
+LONG_GATE_TITLE = "Deploy the nightly job and warm the cache, on a Saturday morning"  # 64 characters
+
+
+def test_a_new_gate_title_holds_at_most_60_characters(tmp_path: Path) -> None:
+    """Ruling 2: a gate written new (`init`, `slices add`, `tune add`) holds a title of at most 60 characters; the
+    refusal says where the date or condition goes, and nothing is written."""
+    sixty, over = "T" * 60, "T" * 61
+    assert len(LONG_GATE_TITLE) > rs.GATE_TITLE_MAX == 60
+    state = rs.init_state("demo", tmp_path, {**TRIAGE, "gates": [{"id": "ship", "title": sixty, "done_when": "out"}]})
+    assert rs.gate_row(state, "ship")["title"] == sixty
+    with pytest.raises(rs.RoadmapError) as raised:
+        rs.init_state("demo", tmp_path, {**TRIAGE, "gates": [{"id": "ship", "title": over, "done_when": "out"}]})
+    assert str(raised.value) == (
+        "gate ship title has 61 characters, over 60: a title names the task only; put its date, time window or"
+        " condition in kickoff as the first step, `When: ...`"
+    )
+    state = _intake_state(tmp_path)
+    with pytest.raises(rs.RoadmapError, match="gate ship title has 64 characters, over 60"):
+        rs.slices_add(state, {"slices": [dict(NEW_SLICE)], "gates": [{"id": "ship", "title": LONG_GATE_TITLE}]})
+    assert "export" not in [row["id"] for row in state.slices], "every item is checked before any is written"
+    state.header["status"] = "merged"
+    tune = [{"id": "t1-colors", "title": "Colors", "size": "S", "tunes": "api"}]
+    with pytest.raises(rs.RoadmapError, match="gate t1-ship title has 61 characters"):
+        rs.tune_add(state, tune, {"api": "merged"}, [{"id": "t1-ship", "title": over}])
+    assert state.header["status"] == "merged" and "t1-colors" not in [row["id"] for row in state.slices]
+    result = rs.tune_add(state, tune, {"api": "merged"}, [{"id": "t1-ship", "title": sixty}])
+    assert result["gates"] == ["t1-ship"]
+
+
+@needs_git
+def test_an_old_gate_with_a_long_title_loads_renders_and_ticks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A state file from before the limit keeps a long gate title: it loads, the task file shows it, `tick` ticks
+    it, `set gate` still writes the row (the limit is not checked there), and `slices add` grows the cut beside it."""
+    monkeypatch.setenv("ROADMAP_NO_GH", "1")
+    monkeypatch.setenv("ROADMAP_NO_FETCH", "1")
+    home = make_repo(tmp_path)
+    state = rs.init_state("demo", home, TRIAGE, status="intake")
+    state.path = home / rs.STATE_DIR / "demo.md"
+    rs.save_state(state)
+    state.path.write_text(_set_cell(state.path.read_text(encoding="utf-8"), "infra", "title", LONG_GATE_TITLE),
+                          encoding="utf-8")
+    state = rs.load_state(home, "demo")
+    assert rs.gate_row(state, "infra")["title"] == LONG_GATE_TITLE
+    assert LONG_GATE_TITLE in rs.render_you(state, home, set())
+    out = run_cli(home, "tick", "infra")
+    assert out.returncode == 0, out.stdout + out.stderr
+    state = rs.load_state(home, "demo")
+    assert rs.gate_row(state, "infra")["ticked"] == "yes"
+    rs.apply_set(state, "gate", "infra", ["ready-when=status:released", f"title={LONG_GATE_TITLE} again"])
+    result = rs.slices_add(state, {"slices": [dict(NEW_SLICE)], "gates": [{"id": "ship", "title": "Ship it"}]})
+    assert result == {"added": ["export"], "gates": ["ship"]}
+    rs.save_state(state)
+    again = rs.gate_row(rs.load_state(home, "demo"), "infra")
+    assert (again["title"], again["ticked"]) == (f"{LONG_GATE_TITLE} again", "yes")
+
+
+def test_a_triage_gate_carries_its_steps_in_kickoff(tmp_path: Path) -> None:
+    """A triage gate's optional `kickoff` is its steps in order, separated by ';', a `When:` step first: the task
+    file lists them as its steps and `todo sync` writes the `When:` line first under the item. A value the cell
+    cannot hold is refused as any cell's is. Without the key the gate is written as before, byte for byte (the
+    fixture of `test_a_state_file_from_before_reads_the_same` pins the outputs of such a cut)."""
+    gate = {"id": "deploy-job", "title": "Deploy the nightly job", "kind": "advisory", "done_when": "the first run is logged",
+            "ready_when": "status:released",
+            "kickoff": "When: Saturday, 09:30 to 15:00; Run the deploy script; Recompute the past evenings"}
+    state = rs.init_state("demo", tmp_path, {**TRIAGE, "gates": [gate]})
+    assert rs.gate_row(state, "deploy-job")["kickoff"] == gate["kickoff"]
+    state.header["status"] = "released"
+    you = rs.render_you(state, tmp_path, set())
+    assert (
+        "1. Deploy the nightly job\n   - Holds: no slice.\n   - Do this:\n     1. When: Saturday, 09:30 to 15:00.\n"
+        "     2. Run the deploy script.\n     3. Recompute the past evenings.\n   - Check: the first run is logged\n"
+    ) in you
+    text, result = rs.todo_sync("", "demo", rs.follow_up_items(state), None)
+    assert text == "\n".join(["## Roadmap demo: follow-up", "- [ ] Deploy the nightly job (roadmap demo: deploy-job)",
+                              *DEPLOY_BODY, ""]) and result["added"] == ["deploy-job"]
+    for value, words in (("When: now | later", "a '|' or a line break"), ("When: now\nRun it", "a '|' or a line break")):
+        with pytest.raises(rs.RoadmapError) as raised:
+            rs.init_state("demo", tmp_path, {**TRIAGE, "gates": [{**gate, "kickoff": value}]})
+        assert str(raised.value) == f"gate kickoff={value!r}: a value may not hold {words}; reword it"
+    without = {key: value for key, value in gate.items() if key != "kickoff"}
+    plain, empty = (rs.init_state("demo", tmp_path, {**TRIAGE, "gates": [item]}) for item in (without, {**gate, "kickoff": ""}))
+    assert rs.gate_row(plain, "deploy-job") == rs.gate_row(empty, "deploy-job")
+    assert rs.gate_row(plain, "deploy-job")["kickoff"] == ""
+    empty.sections["Log"] = plain.sections["Log"]  # its time stamps may fall in another minute
+    assert rs.render_state(plain) == rs.render_state(empty)
+
+
+# ---------------------------------------------------------------- the closing messages: `kickoff next` (task 3.1)
+
+def _close_slice(ident: str, title: str, lane: str = "repo") -> dict[str, Any]:
+    return {"id": ident, "title": title, "lane": lane, "depends_on": [], "plan_after": "", "size": "M", "lead": "agent"}
+
+
+# invented names only: the roadmap `shop`, its repository `shop`, another repository `api`
+CLOSE_TRIAGE: dict[str, Any] = {
+    "concurrency": 2,
+    "slices": [
+        _close_slice("cart", "Cart page"), _close_slice("pay", "Payments"),
+        _close_slice("feed", "Price feed", "other:api"), _close_slice("promo", "Promo banner", "parked"),
+    ],
+    "gates": [
+        {"id": "dns", "title": "Point the shop domain", "owner": "user", "blocks": [], "done_when": "the domain answers"},
+        {"id": "card", "title": "Test card key", "owner": "user", "blocks": ["pay"], "kind": "slice",
+         "done_when": "the test card pays"},
+        {"id": "look", "title": "Look at the cart", "owner": "user", "blocks": [], "kind": "release",
+         "done_when": "the cart totals read right"},
+        {"id": "deploy", "title": "Deploy the price feed", "owner": "user", "blocks": [], "ready_when": "status:released",
+         "kickoff": "When: Sunday morning; Run the deploy script", "done_when": "the feed answers"},
+        {"id": "backfill", "title": "Backfill the old prices", "owner": "user", "blocks": [],
+         "ready_when": "status:released", "done_when": "the old prices load"},
+    ],
+}
+CLOSE_BOARD = "http://127.0.0.1:8765/"
+CLOSE_FACTS_FILE = (
+    "tests: web 120 passed; api 48 passed\n"
+    "review: Checkout: the tax line on a phone\n"
+    "\n"
+    "review: Search: an empty result\n"
+    "reason: because the sale starts on Friday.\n"
+)
+CLOSE_TODOS = (
+    "# TODOS\n\n"
+    "## Roadmap shop: later\n"
+    "- [ ] Cache the price list (roadmap shop: later-cart-1)\n"
+    "  - [ ] a step under it\n"
+    "- [x] Rename the old flag (roadmap shop: later-run-1)\n"
+    "- [ ] My own note\n\n"
+    "## Roadmap shop: follow-up\n"
+    "- [ ] Deploy the price feed (roadmap shop: deploy)\n"
+)
+
+
+def _close_state(tmp_path: Path, status: str = "merged") -> tuple[rs.State, str, dict[str, Any]]:
+    """The roadmap `shop` at `status`: home `<tmp>/shop` (trunk dev), a Repos row `api` (trunk dev, its folders
+    absent, so its main reads `main`), three slices merged (two here, one in `api`) and one parked; its home as a
+    posix path, and a status payload as `kickoff next` passes it, without `close_holds` (read from the slices)."""
+    home = tmp_path / "shop"
+    home.mkdir()
+    state = rs.init_state("shop", home, CLOSE_TRIAGE)
+    state.path = home / rs.STATE_DIR / "shop.md"
+    state.header["status"] = status
+    state.repos.append({**{col: "" for col in rs.REPO_COLUMNS}, "name": "api", "path": (tmp_path / "api").as_posix(),
+                        "trunk": "dev", "home": (tmp_path / "api-dev").as_posix()})
+    posix = Path(state.header["home"]).as_posix()
+    payload = {
+        "next_command": "/roadmap:done" if status == "merged" else "none", "trunk": "dev", "main_branch": "main",
+        "main_checkout": posix, "you_path": f"{posix}/docs/roadmap/shop.you.md",
+        "slices": [{"id": "cart", "status": "merged", "repo": ""}, {"id": "pay", "status": "merged", "repo": ""},
+                   {"id": "feed", "status": "merged", "repo": "api"}, {"id": "promo", "status": "parked", "repo": ""}],
+    }
+    return state, posix, payload
+
+
+def _close_board(state: rs.State, monkeypatch: pytest.MonkeyPatch, answers: bool = True) -> list[str]:
+    """A recorded board whose answer is faked; returns the list of the urls asked."""
+    state.header["board-url"] = CLOSE_BOARD
+    asked: list[str] = []
+
+    def alive(url: str, slug: str, *args: Any, **kwargs: Any) -> bool:
+        asked.append(url)
+        return answers and slug == "shop"
+
+    monkeypatch.setattr(rs, "board_alive", alive)
+    return asked
+
+
+def _tick(state: rs.State, *ids: str) -> None:
+    for gate in state.gates:
+        if gate["id"] in ids:
+            gate["ticked"] = "yes"
+
+
+def test_close_message_one_whole(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Message 1, whole, against the approved text: two repositories, the tests, items and folders left over, a
+    board that answers; `dns` (advisory) and `card` (slice) hold the close."""
+    state, home, payload = _close_state(tmp_path)
+    _close_board(state, monkeypatch)
+    rs.close_facts_record(state, rs.parse_close_facts(CLOSE_FACTS_FILE))
+    (Path(home) / "TODOS.md").write_text(CLOSE_TODOS, encoding="utf-8")
+    kept = tmp_path / "wt-feed"
+    kept.mkdir()
+    for line in (f"kept worktree {kept.as_posix()}: repo missing", f"kept worktree {(tmp_path / 'gone').as_posix()}: locked",
+                 f"kept worktree {kept.as_posix()}: repo missing"):
+        rs.append_log(state, line)
+    text = rs.next_block(state, tmp_path, payload)
+    assert text == f"""\
+**Shop is built and merged into the trunk `dev`, and every check passes. 2 manual tasks need you before you can review it.**
+
+**Result**
+- **Slices:** 3 of 4 merged, in `shop` (2) and `api` (1), 1 parked
+- **Tests:** web 120 passed; api 48 passed
+- **Left over:** 2 items and 1 folder, none blocking. Details: `TODOS.md`, under "Roadmap shop: later"
+
+**Next: do these with Claude**
+Open a clean Claude session in `{home}` and paste this:
+
+`Read {home}/docs/roadmap/shop.you.md and guide me through the tasks under "Do now", one at a time.`
+
+Each card on the dashboard turns done as its task is ticked: {CLOSE_BOARD}
+When all are done, Claude tells you shop is ready to review.""", text
+    assert rs.next_message(state, tmp_path, payload) == 1
+    assert [g["id"] for g in rs.close_holds(state, {"cart", "pay", "feed"})] == ["dns", "card"]
+
+
+def test_close_message_two_whole(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Message 2, whole: the tasks ticked, a preview, the open release check then the tail's review points, both
+    repositories released, the recommendation's reason stored without "because" and its period."""
+    state, home, payload = _close_state(tmp_path)
+    _tick(state, "dns", "card")
+    _close_board(state, monkeypatch)
+    state.header["preview-url"] = "https://preview.example.com/shop"
+    rs.close_facts_record(state, rs.parse_close_facts(CLOSE_FACTS_FILE))
+    text = rs.next_block(state, tmp_path, payload)
+    assert text == f"""\
+**Shop is ready for your review. It is merged into the trunk `dev` and every check passes. Nothing is live yet.**
+
+**Result**
+- **Slices:** 3 of 4 merged, in `shop` (2) and `api` (1), 1 parked
+- **Tests:** web 120 passed; api 48 passed
+- **Dashboard:** {CLOSE_BOARD}
+
+**Step 1: review the preview**
+https://preview.example.com/shop
+- Look at the cart: the cart totals read right
+- Checkout: the tax line on a phone
+- Search: an empty result
+
+**Step 2: choose**, in a clean session in `{home}`
+- **It looks right:** type `/roadmap:done`. It asks once, then releases both repositories to main (this may deploy your live site).
+- **It needs changes:** type `/roadmap:tune` for one more round of fixes. You then come back to this message.
+
+Recommended: `/roadmap:done` if the preview looks right, because the sale starts on Friday.""", text
+    assert rs.next_message(state, tmp_path, payload) == 2
+
+
+def test_close_message_three_whole(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Message 3, whole: released in both repositories, the two open after-release tasks numbered (the `When:`
+    step after the title, without its period), the prompt that works through `TODOS.md`, the board's line."""
+    state, home, payload = _close_state(tmp_path, "released")
+    _close_board(state, monkeypatch)
+    text = rs.next_block(state, tmp_path, payload)
+    assert text == f"""\
+**Shop is released to main in both repositories, and the roadmap is closed.**
+
+**Follow-up tasks**
+2 tasks remain now that the release is live. They are already in `TODOS.md`, under "Roadmap shop: follow-up".
+1. Deploy the price feed: Sunday morning
+2. Backfill the old prices
+
+**When you want to do them**
+Open a clean Claude session in `{home}` and paste this:
+
+`Read {home}/TODOS.md and guide me through the tasks under "Roadmap shop: follow-up", one at a time. Tick each one when it is done.`
+
+**Dashboard:** {CLOSE_BOARD} shows the finished roadmap. Use **Save a copy** there to keep it; it shuts down after you close the tab.""", text
+    assert rs.next_message(state, tmp_path, payload) == 3
+    _tick(state, "deploy", "backfill")
+    assert rs.next_block(state, tmp_path, payload) == (
+        "**Shop is released to main in both repositories, and the roadmap is closed.**\n\n"
+        f"**Dashboard:** {CLOSE_BOARD} shows the finished roadmap. Use **Save a copy** there to keep it; it shuts down"
+        " after you close the tab."
+    ), "no task left: the first line and the dashboard"
+
+
+def test_close_messages_with_a_trunk_that_is_main(tmp_path: Path) -> None:
+    """The trunk is main and no other repository: nothing is released. Every message whole, with one task, no
+    board, no preview and no facts."""
+    state, home, payload = _close_state(tmp_path)
+    state.repos.clear()
+    payload = {**payload, "trunk": "main",
+               "slices": [{"id": "cart", "status": "merged", "repo": ""}, {"id": "pay", "status": "merged", "repo": ""}]}
+    _tick(state, "card")
+    assert rs.next_block(state, tmp_path, payload) == f"""\
+**Shop is built and merged into `main`, and every check passes. 1 manual task needs you before you can review it.**
+
+**Result**
+- **Slices:** 2 of 2 merged
+
+**Next: do these with Claude**
+Open a clean Claude session in `{home}` and paste this:
+
+`Read {home}/docs/roadmap/shop.you.md and guide me through the tasks under "Do now", one at a time.`
+
+When all are done, Claude tells you shop is ready to review."""
+    _tick(state, "dns")
+    assert rs.next_block(state, tmp_path, payload) == f"""\
+**Shop is ready for your review. It is merged into `main` and every check passes.**
+
+**Result**
+- **Slices:** 2 of 2 merged
+
+**Step 1: review the result** on `main`
+- Look at the cart: the cart totals read right
+
+**Step 2: choose**, in a clean session in `{home}`
+- **It looks right:** type `/roadmap:done`. It closes the roadmap; the work is already on main.
+- **It needs changes:** type `/roadmap:tune` for one more round of fixes. You then come back to this message.
+
+Recommended: `/roadmap:done` if the result looks right."""
+    state.header["status"] = "released"
+    _tick(state, "backfill")
+    assert rs.next_block(state, tmp_path, {**payload, "next_command": "none"}) == f"""\
+**Shop is closed. It was built on `main`, so there was no release.**
+
+**Follow-up tasks**
+1 task remains. It is already in `TODOS.md`, under "Roadmap shop: follow-up".
+1. Deploy the price feed: Sunday morning
+
+**When you want to do them**
+Open a clean Claude session in `{home}` and paste this:
+
+`Read {home}/TODOS.md and guide me through the tasks under "Roadmap shop: follow-up", one at a time. Tick each one when it is done.`"""
+
+
+def test_close_messages_count_the_repositories_released(tmp_path: Path) -> None:
+    """One repository with a trunk other than main: its trunk and main by name. Three: their number. Only another
+    repository has one: still that one release (the opening line follows this repository's trunk)."""
+    state, _, payload = _close_state(tmp_path)
+    _tick(state, "dns", "card")
+    one = "It asks once, then releases the trunk `dev` to `main` (this may deploy your live site)."
+    saved = list(state.repos)
+    state.repos.clear()
+    assert f"type `/roadmap:done`. {one}" in rs.next_block(state, tmp_path, payload)
+    state.header["status"] = "released"
+    assert rs.next_block(state, tmp_path, payload).startswith("**Shop is released to `main`, and the roadmap is closed.**")
+    state.header["status"] = "merged"
+    state.repos.extend(saved)
+    state.repos.append({**saved[0], "name": "jobs"})
+    three = {**payload, "slices": [*payload["slices"], {"id": "cron", "status": "merged", "repo": "jobs"}]}
+    assert ("type `/roadmap:done`. It asks once, then releases the 3 repositories to main (this may deploy your live"
+            " site).") in rs.next_block(state, tmp_path, three)
+    state.header["status"] = "released"
+    assert rs.next_block(state, tmp_path, three).startswith(
+        "**Shop is released to main in the 3 repositories, and the roadmap is closed.**"
+    )
+    state.header["status"] = "merged"
+    state.repos[:] = saved
+    mixed = rs.next_block(state, tmp_path, {**payload, "trunk": "main"})
+    assert mixed.startswith("**Shop is ready for your review. It is merged into `main`") and f"`/roadmap:done`. {one}" in mixed
+
+
+def test_close_messages_leave_out_a_repository_whose_slices_were_all_parked(tmp_path: Path) -> None:
+    """`/roadmap:done` §3 releases a Repos row only when it received a merge in this roadmap: `api`, whose one slice
+    was parked (a parked slice's lane names no repository), is no release in message 2 nor in message 3."""
+    state, _, payload = _close_state(tmp_path)
+    _tick(state, "dns", "card")
+    parked = {**payload, "slices": [item if item["id"] != "feed" else {"id": "feed", "status": "parked", "repo": ""}
+                                    for item in payload["slices"]]}
+    assert [r["name"] for r in rs.release_repos(state, tmp_path, parked)] == ["shop"]
+    text = rs.next_block(state, tmp_path, parked)
+    assert ("type `/roadmap:done`. It asks once, then releases the trunk `dev` to `main` (this may deploy your live"
+            " site).") in text and "both repositories" not in text
+    state.header["status"] = "released"
+    text = rs.next_block(state, tmp_path, parked)
+    assert text.startswith("**Shop is released to `main`, and the roadmap is closed.**") and "both" not in text
+    assert [r["name"] for r in rs.release_repos(state, tmp_path, payload)] == ["shop", "api"], "a merge in api counts"
+
+
+def test_close_messages_when_intake_created_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Intake made home: message 1 still opens the guided session in home; message 2 names a folder per choice
+    (done in the main checkout, tune in home); message 3 opens in the main checkout (the close removed home)."""
+    state, home, payload = _close_state(tmp_path)
+    state.header["home-created"] = "yes"
+    main = (tmp_path / "shop-main").as_posix()
+    monkeypatch.setattr(rs, "main_checkout", lambda folder: Path(main))
+    payload = {**payload, "main_checkout": main}
+    assert f"Open a clean Claude session in `{home}` and paste this:" in rs.next_block(state, tmp_path, payload)
+    _tick(state, "dns", "card")
+    lines = rs.next_block(state, tmp_path, payload).splitlines()
+    assert lines[lines.index("**Step 2: choose**, each in a clean session in the folder it names") + 1:][:2] == [
+        f"- **It looks right:** in `{main}`, type `/roadmap:done`. It asks once, then releases both repositories to main"
+        " (this may deploy your live site).",
+        f"- **It needs changes:** in `{home}`, type `/roadmap:tune` for one more round of fixes. You then come back to"
+        " this message.",
+    ], lines
+    state.header["status"] = "released"
+    text = rs.next_block(state, tmp_path, payload)
+    assert f"Open a clean Claude session in `{main}` and paste this:" in text and f"`Read {main}/TODOS.md and" in text
+
+
+def test_close_message_after_a_tune_round(tmp_path: Path) -> None:
+    """A tune round's tail writes a new set of facts: the last set wins whole (no review point of the round before
+    survives), and the round's slices count."""
+    state, _, payload = _close_state(tmp_path)
+    _tick(state, "dns", "card")
+    rs.close_facts_record(state, rs.parse_close_facts(CLOSE_FACTS_FILE))
+    state.header["tune-round"] = "1"
+    rs.close_facts_record(state, rs.parse_close_facts("tests: web 131 passed\n"))
+    assert rs.close_facts(state) == {"tests": "web 131 passed", "review": [], "reason": ""}
+    payload = {**payload, "slices": [*payload["slices"], {"id": "t1-tax", "status": "merged", "repo": ""}]}
+    text = rs.next_block(state, tmp_path, payload)
+    assert "- **Slices:** 4 of 5 merged, in `shop` (3) and `api` (1), 1 parked\n- **Tests:** web 131 passed\n" in text, text
+    assert "Search: an empty result" not in text and "sale" not in text, text
+    assert text.endswith("Recommended: `/roadmap:done` if the result looks right."), text
+
+
+def test_close_messages_drop_every_slot_without_data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No data, no line: no slices, no tests, nothing left over and no board give no Result part; a board that does
+    not answer gives no line (and is never started); only folders, or a single item, word the left-over line so."""
+    state, home, payload = _close_state(tmp_path)
+    asked = _close_board(state, monkeypatch, answers=False)
+    bare = {**payload, "slices": []}
+    text = rs.next_block(state, tmp_path, bare)
+    assert "**Result**" not in text and "dashboard" not in text and "Each card" not in text, text
+    assert asked == [CLOSE_BOARD], "the recorded board is only asked"
+    assert text.split("\n\n")[1] == "**Next: do these with Claude**\n" + f"Open a clean Claude session in `{home}` and paste this:"
+    kept = tmp_path / "kept"
+    kept.mkdir()
+    rs.append_log(state, f"kept worktree {kept.as_posix()}: locked")
+    assert ("- **Left over:** 1 folder, none blocking. `/roadmap:done` names them."
+            in rs.next_block(state, tmp_path, bare).splitlines())
+    state.sections["Log"] = ""
+    (Path(home) / "TODOS.md").write_text("## Roadmap shop: later\n- [ ] One thing (roadmap shop: later-run-1)\n",
+                                         encoding="utf-8")
+    assert ('- **Left over:** 1 item, none blocking. Details: `TODOS.md`, under "Roadmap shop: later"'
+            in rs.next_block(state, tmp_path, bare).splitlines())
+    _tick(state, "dns", "card", "look")
+    two = rs.next_block(state, tmp_path, bare)
+    assert two.split("\n\n")[1] == "**Step 1: review the result** on the trunk `dev`", two
+    assert "Dashboard" not in two and "because" not in two, two
+    state.header["status"] = "released"
+    assert rs.next_block(state, tmp_path, bare).count("\n\n") == 3, "no dashboard line when the board does not answer"
+
+
+def test_close_facts_parse_and_refuse() -> None:
+    """`close facts --from`: lines in any order, blank lines skipped; any other line, a second tests or reason, a
+    sixth review line, an empty text or a value a Log reader would take for its own refuses the whole file."""
+    assert rs.parse_close_facts(CLOSE_FACTS_FILE) == {
+        "tests": "web 120 passed; api 48 passed",
+        "review": ["Checkout: the tax line on a phone", "Search: an empty result"],
+        "reason": "the sale starts on Friday",
+    }
+    assert rs.parse_close_facts("reason: Because it is due.\n") == {"tests": "", "review": [], "reason": "it is due"}
+    cases = {
+        "tests: a\nnotes: b\n": "line 2 is not `tests: <text>`",
+        "tests: a\ntests: b\n": "line 2: a second `tests` line",
+        "reason: a\n\nreason: b\n": "line 3: a second `reason` line",
+        "".join(f"review: point {n}\n" for n in range(6)): "line 6: a review line past the 5",
+        "tests:   \n": "line 1 has an empty text",
+        "reason: because.\n": "line 1 has an empty text",
+        "review: the board shows status=done\n": "status=",
+        "Tests: a\n": "line 1 is not",
+    }
+    for text, message in cases.items():
+        with pytest.raises(rs.RoadmapError, match=re.escape(message)):
+            rs.parse_close_facts(text)
+
+
+@needs_git
+def test_close_facts_cli_last_call_wins_and_a_plain_log_line_is_no_fact(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Through the CLI: one Log line per call, printed as stored; the last call wins whole; a refused file writes
+    nothing; `log` refuses a line that starts like the store, and a free line that only looks like it is no fact."""
+    monkeypatch.setenv("ROADMAP_NO_GH", "1")
+    monkeypatch.setenv("ROADMAP_NO_FETCH", "1")
+    home = make_repo(tmp_path)
+    make_state(home)
+    facts = tmp_path / "facts.txt"
+    facts.write_text(CLOSE_FACTS_FILE, encoding="utf-8")
+    out = run_cli(home, "close", "facts", "--from", str(facts))
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert json.loads(out.stdout) == rs.parse_close_facts(CLOSE_FACTS_FILE)
+    facts.write_text("review: The new search\n", encoding="utf-8")
+    assert run_cli(home, "close", "facts", "--from", str(facts)).returncode == 0
+    assert rs.close_facts(rs.load_state(home, "demo")) == {"tests": "", "review": ["The new search"], "reason": ""}
+    log_before = rs.load_state(home, "demo").sections["Log"]
+    facts.write_text("tests: a\ntests: b\n", encoding="utf-8")
+    refused = run_cli(home, "close", "facts", "--from", str(facts))
+    assert refused.returncode == 1 and "a second `tests` line" in json.loads(refused.stdout)["error"]
+    assert rs.load_state(home, "demo").sections["Log"] == log_before, "a refused file writes nothing"
+    fake = 'close facts: {"tests": "all green", "review": [], "reason": ""}'
+    plain = run_cli(home, "log", fake)
+    assert plain.returncode == 1 and "starts like a line a subcommand owns" in json.loads(plain.stdout)["error"]
+    assert run_cli(home, "log", "close facts were written by hand: tests all green").returncode == 0
+    state = rs.load_state(home, "demo")
+    state.sections["Log"] += '\n- 2026-01-05 09:00 close facts: {"tests": "broken"}\n- 2026-01-05 09:01 close facts: {oops'
+    assert rs.close_facts(state) == {"tests": "", "review": ["The new search"], "reason": ""}, "a line of another shape"
+
+
+def test_close_holds_cases() -> None:
+    """Which tasks hold the close: the user's open `advisory` and `slice` gates that are ready, at merged only. Not
+    one whose slices are all parked, not a `release` gate, not a `status:released` task, not a ticked one, not a
+    task of another owner, not one still waiting."""
+    gates = [
+        {"id": "dns", "kind": "advisory", "blocks": "", "ready-when": ""},
+        {"id": "card", "kind": "slice", "blocks": "pay", "ready-when": ""},
+        {"id": "banner", "kind": "slice", "blocks": "promo", "ready-when": ""},
+        {"id": "mixed", "kind": "slice", "blocks": "promo, pay", "ready-when": ""},
+        {"id": "look", "kind": "release", "blocks": "", "ready-when": ""},
+        {"id": "deploy", "kind": "advisory", "blocks": "", "ready-when": "status:released"},
+        {"id": "done", "kind": "advisory", "blocks": "", "ready-when": "", "ticked": "yes"},
+        {"id": "ops", "kind": "advisory", "blocks": "", "ready-when": "", "owner": "claude"},
+        {"id": "later", "kind": "slice", "blocks": "pay", "ready-when": "merged:cart"},
+    ]
+    holder = rs.State(
+        slug="shop", header={**rs.HEADER_DEFAULTS, "status": "merged", "home": "x"},
+        slices=[{"id": "cart", "title": "Cart", "lane": "repo"}, {"id": "pay", "title": "Pay", "lane": "repo"},
+                {"id": "promo", "title": "Promo", "lane": "parked"}],
+        gates=[{"title": g["id"], "owner": "user", "ticked": "no", "done-when": "", "handoff-blocks": "", **g} for g in gates],
+        sections={}, context={},
+    )
+    assert [g["id"] for g in rs.close_holds(holder, set())] == ["dns", "card", "mixed"]
+    assert [g["id"] for g in rs.close_holds(holder, {"cart"})] == ["dns", "card", "mixed", "later"]
+    holder.gates[2]["handoff-blocks"] = "pay"
+    assert "banner" in [g["id"] for g in rs.close_holds(holder, set())], "a handoff-derived slice counts as held"
+    for status in rs.STATUSES:
+        if status != "merged":
+            holder.header["status"] = status
+            assert rs.close_holds(holder, {"cart"}) == [], status
+
+
+@needs_git
+def test_close_hold_later_todo_sync_and_message_three_through_the_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`/roadmap:done`'s path through the hold (task 3.3), on a real repository: at merged one open before-review task
+    holds the close (`close_holds`, message 1); `gates later` frees it (message 2); `todo sync` writes it under the
+    follow-up section; at released message 3 names it, and the close's Log line for it is not refused."""
+    monkeypatch.setenv("ROADMAP_NO_GH", "1")
+    monkeypatch.setenv("ROADMAP_NO_FETCH", "1")
+    home = make_repo(tmp_path, trunk="dev")
+    _init_cli(home, tmp_path)
+    assert run_cli(home, "set", "header", "status=merged").returncode == 0
+    assert run_cli(home, "tick", "keys").returncode == 0  # the slice gate: ticked, so one task is left
+    status = json.loads(run_cli(home, "status", "--no-gh").stdout)
+    assert status["close_holds"] == ["infra"], status["close_holds"]
+    first = json.loads(run_cli(home, "kickoff", "next").stdout)
+    assert first["message"] == 1 and "1 manual task needs you before you can review it." in first["text"], first
+    out = run_cli(home, "gates", "later", "infra")
+    assert out.returncode == 0 and json.loads(out.stdout)["moved"] is True, out.stdout
+    assert json.loads(run_cli(home, "status", "--no-gh").stdout)["close_holds"] == []
+    second = json.loads(run_cli(home, "kickoff", "next").stdout)
+    assert second["message"] == 2 and second["text"].startswith("**Demo is ready for your review."), second
+    synced = json.loads(run_cli(home, "todo", "sync").stdout)
+    assert synced["added"] == ["infra"] and synced["written"] is True, synced
+    todos = (home / "TODOS.md").read_text(encoding="utf-8").splitlines()
+    heading = todos.index(rs.todo_heading("demo", "follow-up"))
+    assert todos[heading + 1] == "- [ ] Infra repo trunk (roadmap demo: infra)", todos
+    assert json.loads(run_cli(home, "todo", "sync").stdout)["written"] is False, "a resume writes nothing"
+    assert run_cli(home, "set", "header", "status=released").returncode == 0
+    third = json.loads(run_cli(home, "kickoff", "next").stdout)
+    assert third["message"] == 3 and "\n1. Infra repo trunk\n" in third["text"], third
+    assert 'under "Roadmap demo: follow-up"' in third["text"], third
+    out = run_cli(home, "log", "task infra moved to TODOS.md")
+    assert out.returncode == 0, out.stdout
+    assert rs.load_state(home, "demo").sections["Log"].endswith("task infra moved to TODOS.md")

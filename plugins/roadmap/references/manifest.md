@@ -36,7 +36,7 @@ the sections and keeps every existing row and value.
 - **Lanes** — `repo: <this repository's ids in dispatch order>`, then one
   `other:<repo>: <ids>` line per other repository, then one line per gate lane (`manual: ...`).
 - **Pre-flight checklist** — one line per gate: `- [ ] <id> (<owner>) blocks: <ids|done only>
-  — done when: <text>`.
+  — done when: <text>`; a gate after the release reads `blocks: none, after the release`.
 - **Success criteria** — `- checks:` with the project checks (`setup-checks`), then every
   slice's `verify` command, an other-repo slice's prefixed `<repo>:` (`- oth:reader: ...`). No
   manual smoke question is asked. A `- manual smoke:` line the user wrote by hand survives a
@@ -47,10 +47,13 @@ the sections and keeps every existing row and value.
 - **Concurrency** — derived (`concurrency: auto` in the header): the wave's slices, in any
   repository, that depend on nothing in the same wave, clamped to 1..4. A number in the header
   is the user's and is never overwritten. The payload's `concurrency` is the effective value.
-- **Gate kinds** — `advisory` gates are listed and never waited on. `slice` gates are enforced
-  at dispatch: a slice an open `slice` gate blocks is not dispatched. `release` gates are held
-  for the final stop, where the tail prints each one beside `/roadmap:done`, which refuses
-  to release while one is open.
+- **Gate kinds** — the run never waits on an `advisory` gate, and the close asks once: an open
+  one due before the review holds `/roadmap:done`, and "later" moves it after the release.
+  `slice` gates are enforced at dispatch: a slice an open `slice` gate blocks is not
+  dispatched. `release` gates are the review's checks: the closing message lists each open
+  one, and the go of `/roadmap:done`'s question confirms them. A `ready-when` of
+  `status:released` marks an `advisory` gate as a task done after the release: it turns ready
+  only at `released`, and a `slice` or `release` gate refuses it.
 - Slice rows gain `size` and `lead` from the handoff. Gates named by handoff blocks are written
   to each gate's `handoff-blocks` column, recomputed from scratch every run (the triage `blocks`
   column is the user's and is never touched); an unknown gate id stops the manifest.

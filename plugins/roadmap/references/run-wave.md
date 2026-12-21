@@ -254,17 +254,14 @@ and `last_wave` equals `wave`), after §12:
 
 1. `STATE worktrees remove`, stops printed and skips logged as in §13 step 2.
 2. Follow `references/tail.md` steps 1 to 8: the Success criteria checks under the red-check
-   rule, `todo tick` per merged slice, the changelog entry, the raw note, `rules retire`,
+   rule and `close facts`, `todo tick` per merged slice and `todo sync`, the changelog entry, the raw note, `rules retire`,
    `set header status=merged` and `gates ready`, the commit, and the memory command (`memory show`),
    which never blocks the run. A red
    check there is a stop (§15) whose line to type is `/roadmap:done`.
-3. `STATE board stop` and the bookkeeping commit. The board stops here so no server
-   outlives the run; the chat carries the release text. When `standing_go.spoken` is true, also
-   run `STATE go spoken --end`.
-4. Print the release stop of `references/tail.md` step 9, with its close lines and its
-   `Next:` block, and end the turn. That step also prints, from `repos list`, one `Release <name>:` line per other
-   repository whose trunk is not main and that received a merge this roadmap (a `merged <id>`
-   Log line for one of its slices): `/roadmap:done` releases those too.
+3. When `standing_go.spoken` is true, run `STATE go spoken --end` and the bookkeeping commit.
+   The board stays up: `/roadmap:done` freezes it at the close.
+4. Print the release stop of `references/tail.md` step 9: the lines about raw notes, then the
+   `text` of `STATE kickoff next` word for word, and end the turn.
 
 A tune round's wave lands here as well: once it is merged, the tail runs again and the
-roadmap is back at `merged`, its release stop naming the tune round.
+roadmap is back at `merged`, its release stop printing the closing message again.

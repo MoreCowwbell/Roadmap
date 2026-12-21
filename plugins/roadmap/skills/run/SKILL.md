@@ -1,6 +1,6 @@
 ---
 name: run
-description: The roadmap orchestrator (PM), in home (<home>) on the trunk (<trunk>). At setup, planning or tuning it shows the slice screens and plans the slices through planner subagents up to the manifest's approval line. Typing /roadmap:run after that line is the standing approval for everything the line names - it runs preflight, fixes the failures that are safe to fix itself and proposes the rest with a yes, captures the trunk's test baseline, starts the board, creates one worktree per slice, runs a one-slice smoke, dispatches slice leads within concurrency and dependency order, watches heartbeats, relaunches stale leads, merges slice PRs into their repository's trunk per the manifest policy or integrates them in its own worktree through an integrator subagent, resumes orphaned runs, compiles the repo wiki through a librarian subagent and captures at each wave boundary, plans the next wave without stopping, and runs the tail (checks, TODOS, changelog, rules retire, worktree removal by the stored list) up to one stop at merged, whose Next block offers two separate choices, /roadmap:tune (one more round) or /roadmap:done (the whole close). A merge conflict at a slice's cut goes to a cut agent, and what it cannot settle becomes one question for the user, answered with `cut <id> yes`, `cut <id> done` or `cut <id> <instruction>`. Gates only the user can close are announced once they become ready, listed as Waiting on you; every rest ends with the clean-session Next block. Triggers on /roadmap:run [tick <gate>... | cut <id> <reply>]. User-invoked only.
+description: The roadmap orchestrator (PM), in home (<home>) on the trunk (<trunk>). At setup, planning or tuning it shows the slice screens and plans the slices through planner subagents up to the manifest's approval line. Typing /roadmap:run after that line is the standing approval for everything the line names - it runs preflight, fixes the failures that are safe to fix itself and proposes the rest with a yes, captures the trunk's test baseline, starts the board, creates one worktree per slice, runs a one-slice smoke, dispatches slice leads within concurrency and dependency order, watches heartbeats, relaunches stale leads, merges slice PRs into their repository's trunk per the manifest policy or integrates them in its own worktree through an integrator subagent, resumes orphaned runs, compiles the repo wiki through a librarian subagent and captures at each wave boundary, plans the next wave without stopping, and runs the tail (checks, TODOS, changelog, rules retire, worktree removal by the stored list) up to one stop at merged, with the closing message - tasks due before the review, else the review, then /roadmap:done or /roadmap:tune. A merge conflict at a slice's cut goes to a cut agent, and what it cannot settle becomes one question for the user, answered with `cut <id> yes`, `cut <id> done` or `cut <id> <instruction>`. Gates only the user can close are announced once they become ready, listed as Waiting on you; every rest ends with the clean-session Next block. Triggers on /roadmap:run [tick <gate>... | cut <id> <reply>]. User-invoked only.
 argument-hint: "[tick <gate>... | cut <id> <reply>]"
 disable-model-invocation: true
 ---
@@ -22,7 +22,7 @@ the integrator and the librarian do. You plan, dispatch, watch, merge, integrate
 report. Scripts: `STATE <subcommand>` (the `STATE` line above)
 through Bash, always from home (every shell command you run starts with `cd "<home>" && `; the
 `git` and `gh` commands for an other-repo slice start with `cd "<home of that repo>" &&` instead,
-§6; leads and the integrator get their own prefix). Every subcommand prints JSON except `brief`,
+§6). Every subcommand prints JSON except `brief`,
 which prints plain text (an error is still the `{"error": ...}` line); `{"error": ...}` means stop
 and show it. Below, `<N>` is the status payload's `wave` (the `wave=` of `brief`'s first line, the
 same number),
@@ -55,8 +55,6 @@ warning; it is printed for the user to type only when it needs the user's hands 
 secret, a browser). The Never list (§16) bounds it.
 
 ## Index
-
-Each section of the run, or part of one, and the file that holds it.
 
 - §1 Where are we: references/run-start.md
 - §2 Preflight, from the repo at this moment: references/run-start.md
@@ -133,6 +131,7 @@ A record with no end line is an open agent: it keeps the run awake (§15).
 
 **Events**, each read when it comes:
 - before the loop's first dispatch, arm the watchdog, once per run; then at each monitor expiry, and when a second watcher is refused: `run-loop.md`, "The watchdog", then "The lost-lead sweep";
+- the user's answer for a live agent: `run-loop.md`, "Quiescence and replies", "An answer for a live agent";
 - a red local check: `run-loop.md`, "The red local check".
 
 Loop until the wave is merged, then §12 and §13 (or §14 after the last wave), or until the run
