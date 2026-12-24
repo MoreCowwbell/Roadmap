@@ -1569,8 +1569,11 @@ INTEGRATION: dict[str, Any] = {
 }
 
 
-def _view_of(tmp_path: Path, over: dict[str, dict[str, Any]] | None = None, **top: Any) -> dict[str, Any]:
-    state = board_state(tmp_path)
+def _view_of(tmp_path: Path, over: dict[str, dict[str, Any]] | None = None, state: rs.State | None = None,
+             **top: Any) -> dict[str, Any]:
+    """The view of `state`, or of a new one. A new state's Log line carries the minute it was made,
+    so two views that are compared share one state."""
+    state = state or board_state(tmp_path)
     return bd.board_payload([state], tmp_path, statuses=[fake_status(state, over or {}, **top)], now=0)["roadmaps"][0]
 
 
@@ -1624,12 +1627,13 @@ def test_a_payload_with_marks_flaky_and_a_closed_step_renders(tmp_path: Path) ->
     closed = {"kind": "closed", "id": None, "via": None, "pr": None, "stamp": "2026-11-28T12:00"}
     landed = {"kind": "landed", "id": None, "via": None, "pr": 9, "stamp": "2026-11-28T11:50"}
     widened = {**INTEGRATION, "landed": 9, "steps": [*INTEGRATION["steps"], landed, closed], "current": closed}
-    view = _view_of(tmp_path, integration=widened, marks={"smoke-start": "0123abc", "memory-w1": "done"},
+    state = board_state(tmp_path)
+    view = _view_of(tmp_path, state=state, integration=widened, marks={"smoke-start": "0123abc", "memory-w1": "done"},
                     flaky={"bld": ["tests/a.py::t"]})
     integ = view["integration"]
     assert [s["kind"] for s in integ["steps"]][-2:] == ["landed", "closed"] and integ["landed"] == 9
     assert integ["current"] == closed
-    plain = _view_of(tmp_path)
+    plain = _view_of(tmp_path, state=state)
     assert {k: v for k, v in view.items() if k != "integration"} == {k: v for k, v in plain.items() if k != "integration"}, (
         "marks and flaky change nothing else on the board")
 

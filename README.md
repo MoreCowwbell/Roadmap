@@ -2,9 +2,11 @@
 
 **Agents finish tasks. Roadmap finishes entire projects. Stop being the bottleneck.**
 
+Roadmap is a Claude Code plugin that turns large, complex to-do lists—even those with unrelated tasks—into reviewed, tested code integrated into your project. It guides you through a detailed design process, then a coordinated swarm of agents builds everything hands-free, in parallel wherever possible.
+
 Getting Claude to spawn a few agents is easy. But those agents work from a one-paragraph prompt, live and die with your session, change the same files, and hand you a pile of work to check and fit together. You can't run twenty agents if you can't trust the output of one.
 
-Roadmap is the project manager for the whole build:
+How it works:
 
 1. **Plan.** You plan your entire to-do list with it once, in detail. It guides you like a mentor: one question at a time, most with a recommended answer.
 2. **Build.** It runs the build for as long as it takes, hours or days. Every piece gets its own spec, plan, branch, review and pull request, and the pieces build in parallel, in the right order. Every finished branch is reviewed by an agent that did not write it.
@@ -16,7 +18,7 @@ Stop babysitting your agents. Hand off the whole project, with confidence.
 
 ![The roadmap board: ten slices of a web shop spread across five columns, Planning, Planned, Building, PR open and Merged; above them every agent running now with its last sign of life, and the wave's integration step by step; one slice paused on a usage limit and one gate waiting on you](.github/assets/board.png)
 
-Watching agents work is not the same as getting work done. The board is one plain page that shows what is moving, what is finished and what is waiting for you, so you can look and get back to your day.
+Watching agents work is not the same as getting work done. The board is one plain page that shows what is moving, what is finished and what is waiting for you.
 
 > **Before you start.** For one feature or a quick fix, plain Claude Code is enough; roadmap is worth setting up for a list of several pieces. A run starts many agents, so it uses far more tokens than one session. It also needs Claude Code's bypass mode, in which agents run commands on your machine without asking, so use it only in a repository you trust (see [What you need](#what-you-need)).
 
@@ -31,13 +33,13 @@ Type the first two lines in your terminal:
 
 3. `/roadmap:install`
 
-The second line may say that some options are not set yet. `/roadmap:install` sets them, so there is nothing to do there.
+The second line may say that some options are not set yet. `/roadmap:install` sets them.
 
 ## How to use it
 
 The one command to remember is `/roadmap:intake`. 
 
-Every step ends by naming what to type next, so you never need to come back here.
+Every step ends by naming what to type next.
 
 1. **`/roadmap:intake`** is the planning chat, and the one part that needs your full attention. Bring your to-do list or just talk. One question at a time, it agrees the scope with you, asks which branch to build on, and cuts the work into slices (pieces that can be built on their own), each with a one-line description, the slices it depends on, and any gate (a step only you can take, such as adding a live payment key). Then it settles how each slice should behave. Say `go` and it plans the first wave of slices; the run plans the later waves as it reaches them.
 2. **`/roadmap:run`** builds, in a session started in bypass mode (see [What you need](#what-you-need)). The orchestrator (the one agent that runs the roadmap, and never writes code itself) dispatches the slices in waves (batches built one after the other), in dependency order, and merges the finished ones as their checks turn green, or together at the end of the wave when they touched the same files. It stops when everything is merged. Check the board when you like; the run tells you the moment a gate of yours is ready.
@@ -69,7 +71,7 @@ Lost, or back after a crash, a closed terminal or tokens that ran out? Type `/ro
 
 **Tokens spent where they count.** Judgement work (cutting the list, planning, checking plans, resolving conflicts, grading contracts) runs on the top model tier, and building and code review one tier below; you pick both tiers at install. When a fresh session would serve you better, roadmap says so and hands you the exact lines to paste into it. Agents whose work another agent checks are told not to call an advisor tool, and the environment variable `CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1` turns the advisor off for every session on a machine.
 
-**A board that stays out of your way.** You should never have to ask how it is going, and never have to sit and watch. A local, read-only page shows every slice as a card in one of five columns, from Planning to Merged, with its lead's heartbeat, its progress, its dependencies, and a gate of yours outlined in orange the moment it is ready. Above the columns it lists every agent running now (leads and their helpers, planners, the integrator, the librarian) with its last sign of life, and shows a merge of the wave step by step. **Save a copy** keeps it after the close.
+**A board that stays out of your way.** You should never have to ask how it is going. A local, read-only page shows every slice as a card in one of five columns, from Planning to Merged, with its lead's heartbeat, its progress, its dependencies, and a gate of yours outlined in orange the moment it is ready. Above the columns it lists every agent running now (leads and their helpers, planners, the integrator, the librarian) with its last sign of life, and shows a merge of the wave step by step. **Save a copy** keeps it after the close.
 
 ## What you need
 
