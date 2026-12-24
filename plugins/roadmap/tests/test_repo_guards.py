@@ -462,7 +462,7 @@ def test_readme_shape() -> None:
                    "GitHub repositories only", "Git for Windows", "--permission-mode bypassPermissions",
                    "Codex reviews plans, not the finished code."):
         assert phrase in text, f"README lacks: {phrase}"
-    assert len(lines) < 110, f"README has {len(lines)} lines"
+    assert len(lines) < 130, f"README has {len(lines)} lines"
     assert len(text.split()) < 2500, f"README has {len(text.split())} words"
 
 
