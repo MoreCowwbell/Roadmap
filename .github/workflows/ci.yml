@@ -4,27 +4,27 @@ name: ci
 permissions:
   contents: read
 
-# By hand only, on any branch: each run is five jobs, two of them billed at a multiple. A pull
-# request or a merge runs none; the gate before a PR is the local test run, and a release needs
-# a run started by hand on main.
+# On a push to main in a public repository, where minutes are free, and by hand anywhere. A
+# private repository bills them (macOS and Windows at a multiple), so there a push skips every
+# job, and a run by hand leaves out Python 3.12 on macOS and Windows. A pull request runs none.
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 jobs:
   test:
     name: ${{ matrix.os }} / py${{ matrix.python }}
+    if: github.event_name != 'push' || !github.event.repository.private
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-24.04, macos-latest, windows-latest]
+        python: ${{ fromJSON(github.event.repository.private && '["3.9"]' || '["3.9", "3.12"]') }}
+        # The one 3.12 cell of a private repository; in a public one it is already in the matrix.
         include:
           - os: ubuntu-24.04
-            python: "3.9"
-          - os: macos-latest
-            python: "3.9"
-          - os: windows-latest
-            python: "3.9"
-          - os: ubuntu-latest
             python: "3.12"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
@@ -50,6 +50,7 @@ jobs:
 
   secret-scan:
     name: secret scan
+    if: github.event_name != 'push' || !github.event.repository.private
     runs-on: ubuntu-latest
     # No pull-requests permission: only the action's pull-request scan reads the PR's commits.
     permissions:
@@ -59,9 +60,9 @@ jobs:
         with:
           fetch-depth: 0
       # Third-party action pinned to a commit: this is v3.0.0 (v2 runs on Node 20, which
-      # hosted runners no longer have). A run by hand scans the whole history. (If a push
-      # trigger comes back: a push run scans only the pushed commits along the first parent,
-      # without merges, so a merged pull request's own commits are not scanned.)
+      # hosted runners no longer have). A run by hand scans the whole history. A push
+      # run scans only the pushed commits along the first parent, without merges, so a merged
+      # pull request's own commits are not scanned.
       - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
