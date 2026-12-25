@@ -2,7 +2,7 @@
 
 **Agents finish tasks. Roadmap finishes entire projects. Stop being the bottleneck.**
 
-Roadmap is a Claude Code plugin that turns large, complex to-do lists—even those with unrelated tasks—into reviewed, tested code integrated into your project. It guides you through a detailed design process, then a coordinated swarm of agents builds everything hands-free, in parallel wherever possible.
+Roadmap is a Claude Code plugin that takes large, complex to-do lists—even those with unrelated tasks—through a guided design process, then deploys a coordinated swarm of agents to build, test, and integrate everything hands-free, in parallel wherever possible.
 
 Getting Claude to spawn a few agents is easy. But those agents work from a one-paragraph prompt, live and die with your session, change the same files, and hand you a pile of work to check and fit together. You can't run twenty agents if you can't trust the output of one.
 
