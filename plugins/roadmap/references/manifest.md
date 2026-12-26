@@ -54,8 +54,8 @@ the sections and keeps every existing row and value.
   one, and the go of `/roadmap:done`'s question confirms them. A `ready-when` of
   `status:released` marks an `advisory` gate as a task done after the release: it turns ready
   only at `released`, and a `slice` or `release` gate refuses it.
-- Slice rows gain `size` and `lead` from the handoff. Gates named by handoff blocks are written
-  to each gate's `handoff-blocks` column, recomputed from scratch every run (the triage `blocks`
+- Slice rows gain `size` from the handoff; `lead` stays the row's own. Gates named by handoff
+  blocks are written to each gate's `handoff-blocks` column, recomputed from scratch every run (the triage `blocks`
   column is the user's and is never touched); an unknown gate id stops the manifest.
   Enforcement uses the union of both columns. A gate of kind `advisory` that a handoff names
   becomes kind `slice` (a gate that names a slice holds it), logged as `gate <id> kind -> slice
@@ -64,6 +64,8 @@ the sections and keeps every existing row and value.
   - `worktree_counts` — the worktrees this wave creates per repository: key `""` is this
     repository (its slices plus one integration worktree under `integrate`), each other key a
     `## Repos` name. `worktree_count` is their sum.
+  - `headless` — the open slices with `lead: headless`; the approval line names them and says
+    what their leads may do.
   - `repos_named` — the other repositories with slices in this wave, the ones the approval line
     names.
   - `wave_moves` — the wave split's moves (above).

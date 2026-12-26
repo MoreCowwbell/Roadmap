@@ -1,8 +1,11 @@
 {
   "name": "contract",
-  "description": "Contract-first harness for long autonomous builds",
+  "description": "Settles what done means before a long build starts: Claude writes a checklist of testable assertions, then builds until a separate evaluator finds every one passing.",
   "author": {
     "name": "MoreCowwbell"
   },
+  "icon": "./.claude-plugin/icon.png",
+  "documentationUrl": "https://github.com/MoreCowwbell/Roadmap/tree/main/plugins/contract#readme",
+  "supportUrl": "https://github.com/MoreCowwbell/Roadmap/issues",
   "license": "MIT"
 }

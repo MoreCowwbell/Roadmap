@@ -125,15 +125,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import doctor  # noqa: E402
 import settings  # noqa: E402
 from plugin_paths import (  # noqa: E402
-    PluginMissing, RoadmapError, config_dir, data_dir, data_option, plugin_path, set_data_option,
+    PluginMissing, RoadmapError, config_dir, data_dir, data_option, plugin_path, set_data_option, update_fix,
 )
 
 # the gitstate API this script is written against; roadgit's gitstate.API_VERSION must equal it
 GITSTATE_API = 1
-VERSIONS_DIFFER = (
-    "roadmap and roadgit are at different versions. Fix: claude plugin update roadgit@cowwbell, then claude "
-    "plugin update roadmap@cowwbell, then restart Claude Code"
-)
+VERSIONS_DIFFER = "roadmap and roadgit are at different versions. Fix: "  # then update_fix
 
 
 def _load_gitstate(refresh: bool = False) -> Any:
@@ -151,7 +148,7 @@ def _load_gitstate(refresh: bool = False) -> Any:
     if getattr(gitstate, "API_VERSION", None) != GITSTATE_API:
         if not refresh:
             return _load_gitstate(refresh=True)
-        raise RoadmapError(VERSIONS_DIFFER)
+        raise RoadmapError(VERSIONS_DIFFER + update_fix("roadgit", "roadmap"))
     return gitstate
 
 
@@ -2351,11 +2348,11 @@ def tune_add(
             raise RoadmapError(f"tune slice {ident}: no title")
         row = _blank_slice(
             id=ident, title=title, lane=parent["lane"], wave=str(wave), size=size, tunes=parent_id,
-            description=" ".join(str(item.get("description") or "").split()), lead=str(item.get("lead", "agent")),
+            description=" ".join(str(item.get("description") or "").split()),
             **{"depends-on": parent_id},
         )
-        if row["lead"] not in LEAD_TYPES:
-            raise RoadmapError(f"tune slice {ident}: lead {row['lead']!r} not in {LEAD_TYPES}")
+        if str(item.get("lead", "agent")) != "agent":  # headless is for a slice too big for one session
+            raise RoadmapError(f"tune slice {ident}: lead {item['lead']!r}; a tune slice is S or M and its lead is agent")
         for key, value in row.items():
             check_enum("slice", key, check_value("slice", key, value))
         rows.append(row)
@@ -2578,6 +2575,12 @@ def plan_check(state: State, root: Path, slice_id: str) -> dict[str, Any]:
             expected = slice_repo(row) or "."
             if block["repo"] != expected:
                 problems.append(f"handoff repo {block['repo']} != {expected}")
+            lead = row["lead"] or "agent"
+            if block["lead"] != lead:
+                problems.append(
+                    f"handoff lead {block['lead']} != {lead}: the slice's row holds the user's answer and decides;"
+                    f" write `- lead: {lead}` in the plan"
+                )
         if section_body(text, CODEX_REVIEW_HEADING).strip() == CODEX_PENDING:
             problems.append("codex review pending")
     return {
@@ -5996,6 +5999,17 @@ def _main_note(repo: dict[str, Any]) -> str:
     return TRUNK_IS_MAIN_NOTE.format(main=main) if repo["trunk"] == main else ""
 
 
+def headless_note(ids: list[str]) -> str:
+    """The approval line's sentence for headless slices: their leads run commands without asking."""
+    if not ids:
+        return ""
+    named = _and_join([f"`{sid}`" for sid in ids])
+    return (
+        f" It also starts the lead of {named} as a separate `claude -p` process in bypass mode, which runs commands on"
+        " this machine without asking; to build it with an ordinary agent instead, say so before you type it."
+    )
+
+
 def approval_line(owner: dict[str, Any], others: list[dict[str, Any]], integrate: bool, wiki: bool) -> str:
     """The manifest's one-line standing approval: what typing `/roadmap:run` approves. `owner`
     is `{"name", "trunk", "count", "main_branch"}`; each other repository `{"name", "trunk",
@@ -6077,8 +6091,7 @@ def build_manifest(
             row["depends-on"] = ", ".join(deps[row["id"]])
         if row["id"] in handoffs:
             block = handoffs[row["id"]]
-            row["size"] = block["size"]
-            row["lead"] = block["lead"]
+            row["size"] = block["size"]  # never `lead`: a headless lead asks for no permission, so only the user picks it
             if is_work(row) and not row["contract"]:
                 row["contract"] = "yes" if block["size"] == "L" or block.get("external", "none") != "none" else "no"
     for g in state.gates:
@@ -6146,6 +6159,9 @@ def build_manifest(
         })
     approved = set(split_list(state.header["approved-repos"]))
     rows = {row["id"]: row for row in state.slices}
+    # later waves too: the run goes on to them without another approval
+    headless = [row["id"] for row in state.slices
+                if is_work(row) and row["lead"] == "headless" and int(row["wave"] or "1") >= wave]
     return {
         "policy": policy, "integration_branch": state.header["integration-branch"], "order": order,
         "overlaps": overlaps,
@@ -6162,7 +6178,8 @@ def build_manifest(
         "needs_approval": state.header["status"] != "running" or bool(set(repos_named) - approved),
         "approval_line": approval_line(
             {**owner, "count": counts[""]}, others, policy == "integrate", wiki,
-        ),
+        ) + headless_note(headless),
+        "headless": headless,
     }
 
 
@@ -7312,10 +7329,10 @@ def preflight(root: Path, state: State, payload: dict[str, Any], model: str | No
     elif not script:
         add("wiki", False,
             f"{WIKI_DIR} present but wiki_compile.py not found (update the roadwiki plugin)",
-            make_fix("user", [], root, "claude plugin update roadwiki@cowwbell"))
+            make_fix("user", [], root, update_fix("roadwiki", restart=False)))
     elif not _script_has_find(script):
         add("wiki", False, f"{WIKI_DIR} present, but {script} has no find subcommand",
-            make_fix("user", [], root, "claude plugin update roadwiki@cowwbell"))
+            make_fix("user", [], root, update_fix("roadwiki", restart=False)))
     else:
         add("wiki", True, f"{WIKI_DIR} present, {wiki['raw_notes']} raw notes, script {script}")
     # a repository whose slices are all in (merged or parked) needs nothing from its home
@@ -11334,7 +11351,7 @@ KICKOFF_KEYS: tuple[str, ...] = (
     "repo_block", "repo_line", "repo_path", "repo_trunk", "state",
     "implementer_model", "reviewer_model", "evaluator_model", "plan_check_model",
     "implementer_agent", "implementer_tools_clause", "tools_line", "owning_home", "look_at", "report_path", "early_reads",
-    "recheck_files", "recheck_commits", "answers_path",
+    "recheck_files", "recheck_commits", "answers_path", "lead",
 )
 # the agent each kickoff starts, by kind: its report file is `<runfiles>/report-<agent name>.md`, the file of the
 # user's answers for it `<runfiles>/answers-<agent name>.md`
@@ -11677,7 +11694,7 @@ def kickoff_vars(
         )
     variables.update({
         "id": slice_id, "title": row["title"], "size": row["size"] or handoff.get("size", "?"),
-        "worktree": worktree, "branch": slice_git_cell(row, "branch"),
+        "lead": row["lead"] or "agent", "worktree": worktree, "branch": slice_git_cell(row, "branch"),
         "plan": plan, "verify": handoff.get("verify", "(no verify command)"),
         "port": row["port"] or "(none)",
         "files_owned": ", ".join(handoff.get("files_owned", [])) or "(none listed)",
@@ -14038,7 +14055,7 @@ def wiki_passthrough(action: str, argv: list[str], cwd: Path) -> int:
     script = wiki_script_path(WIKI_SCRIPTS[action])
     if not script.is_file():
         raise RoadmapError(
-            f"the roadwiki plugin has no {script.name}. Fix: claude plugin update roadwiki@cowwbell"
+            f"the roadwiki plugin has no {script.name}. Fix: {update_fix('roadwiki', restart=False)}"
         )
     args = _find_args(argv, cwd) if action == "find" else list(argv)
     return subprocess.call([sys.executable, str(script), *args], cwd=str(cwd))

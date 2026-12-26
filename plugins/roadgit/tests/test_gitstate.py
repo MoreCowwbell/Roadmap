@@ -2525,5 +2525,6 @@ def test_integrate_skill_removes_only_the_approved_intersection() -> None:
     assert "new question" in text
     assert "then `git worktree prune`" not in text
     manifest = SCRIPT.parents[1] / ".claude-plugin" / "plugin.json"
-    readme = json.loads(manifest.read_text(encoding="utf-8"))["description"]
-    assert "once the trunk has the work" in readme and "once main has the work" not in readme
+    listing = json.loads(manifest.read_text(encoding="utf-8"))["description"]
+    assert "merge when you say yes" in listing and "parallel worktree branches" in listing
+    assert "once main has the work" not in listing

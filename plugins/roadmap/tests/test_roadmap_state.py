@@ -1033,6 +1033,37 @@ def test_plan_check_reports_spec_and_handoff_problems(tmp_path: Path) -> None:
         rs.plan_check(state, tmp_path, "nope")
 
 
+def test_no_plan_changes_the_lead(tmp_path: Path) -> None:
+    """The row holds the user's answer: plan-check refuses a block that differs, either way, the manifest
+    leaves the row alone, and the planner is told the value."""
+    state = make_state(tmp_path)
+    _write(tmp_path, "docs/specs/2026-10-31-api-design.md", "# spec\n")
+    _write(tmp_path, "docs/plans/2026-10-31-api.md", HANDOFF.replace("- lead: agent", "- lead: headless"))
+    row_ = rs.slice_row(state, "api")
+    row_["plan"] = "docs/plans/2026-10-31-api.md"
+    checked = rs.plan_check(state, tmp_path, "api")
+    assert checked["ok"] is False and len(checked["problems"]) == 1
+    assert checked["problems"][0].startswith("handoff lead headless != agent:")
+    assert "`- lead: agent`" in checked["problems"][0]
+    rs.build_manifest(state, rs.load_handoffs(state, tmp_path))
+    assert row_["lead"] == "agent" and row_["size"] == "M"
+    row_["lead"] = "headless"  # as an older version could write it from a plan: the approval line says so
+    assert rs.plan_check(state, tmp_path, "api")["ok"] is True
+    _write(tmp_path, "docs/plans/2026-10-31-api.md", HANDOFF)
+    assert rs.plan_check(state, tmp_path, "api")["problems"][0].startswith("handoff lead agent != headless:")
+    payload = rs.build_manifest(state, rs.load_handoffs(state, tmp_path))
+    assert row_["lead"] == "headless" and payload["headless"] == ["api"]
+    assert "starts the lead of `api` as a separate `claude -p` process in bypass mode" in payload["approval_line"]
+    rs.slice_row(state, "ui").update({"lead": "headless", "wave": "2"})
+    assert rs.build_manifest(state, rs.load_handoffs(state, tmp_path))["headless"] == ["api", "ui"], "later waves too"
+    state.header["wave"] = "2"
+    assert rs.build_manifest(state, rs.load_handoffs(state, tmp_path))["headless"] == ["ui"], "a wave that is done is not"
+    rs.slice_row(state, "ui")["lead"] = "agent"
+    payload = rs.build_manifest(state, rs.load_handoffs(state, tmp_path))
+    assert payload["headless"] == [] and "bypass" not in payload["approval_line"]
+    assert rs.kickoff_vars(state, tmp_path, "api", None, "dev", "planner")["lead"] == "headless"
+
+
 @needs_git
 def test_cli_plan_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ROADMAP_NO_GH", "1")
@@ -8217,6 +8248,15 @@ def test_tune_add_refuses_bad_items(tmp_path: Path, change: dict[str, str], mess
     with pytest.raises(rs.RoadmapError, match=message):
         rs.tune_add(state, [dict(TUNE_ITEM, **change)], MERGED)
     assert rs.render_state(state) == before
+
+
+@pytest.mark.parametrize("lead", ["headless", "robot"])
+def test_tune_add_takes_no_lead_but_agent(tmp_path: Path, lead: str) -> None:
+    state = make_state(tmp_path)
+    state.header["status"] = "merged"
+    with pytest.raises(rs.RoadmapError, match="its lead is agent"):
+        rs.tune_add(state, [dict(TUNE_ITEM, lead=lead)], MERGED)
+    assert all(row["lead"] == "agent" for row in state.slices)
 
 
 def test_tune_add_refuses_parent_not_merged(tmp_path: Path) -> None:

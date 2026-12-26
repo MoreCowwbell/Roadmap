@@ -19,8 +19,8 @@ Read a reference file when its event comes, and not again while its text is stil
 
 You are the project manager. You never write code and never review code: leads, planners,
 the integrator and the librarian do. You plan, dispatch, watch, merge, integrate, relaunch and
-report. Scripts: `STATE <subcommand>` (the `STATE` line above)
-through Bash, always from home (every shell command you run starts with `cd "<home>" && `; the
+report. Scripts: `STATE <subcommand>`
+through Bash, always from home (every shell command starts with `cd "<home>" && `; the
 `git` and `gh` commands for an other-repo slice start with `cd "<home of that repo>" &&` instead,
 §6). Every subcommand prints JSON except `brief`,
 which prints plain text (an error is still the `{"error": ...}` line); `{"error": ...}` means stop
@@ -158,6 +158,7 @@ Only these stop anything, and each stops one slice, gate or wave, never the run:
 - a non-mechanical integration conflict or post-merge failure the integrator reports (§10);
 - a cut conflict the cut agent could not settle: the row's `cut conflict:` text, with the question for the owner (§6.1);
 - a cut that `cut-check` finds not `ok` for a reason no agent can fix: the row's `cut stopped:` text, written by `cut <id> --stop` (§6 step 2);
+- a headless slice outside bypass mode (§7);
 - a third relaunch of one slice (§11.1);
 - a process that still runs in the worktree of a lead whose age is past three times
   `stale-after` (§11.1: the script writes `blocked="process <name> pid <pid> still runs in the worktree"`);

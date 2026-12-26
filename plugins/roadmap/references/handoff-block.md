@@ -44,4 +44,8 @@ Rules
 - `verify` is one shell-neutral command in backticks that proves the slice works; the lead
   runs it before opening the PR and the success criteria run it again after the merge.
 - `lead` is `agent` (an Agent subagent, the default) or `headless` (`claude -p`, the escape
-  hatch for a slice too big for one worktree session).
+  hatch for a slice too big for one worktree session). It repeats the slice's row, which holds
+  the user's answer: a `headless` lead runs commands without asking, so no plan chooses it.
+  `plan-check` refuses a block that differs, and the manifest never copies it to the row.
+  When the user changes their answer, the orchestrator runs `STATE set slice <id> lead=<value>`,
+  writes the same value in the plan if there is one, and commits both.

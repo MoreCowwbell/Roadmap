@@ -405,11 +405,12 @@ def test_no_version_or_email_in_manifests() -> None:
 
 
 def test_owner_name_only_in_manifests_licence_and_readme() -> None:
-    """The organisation name, in any case, appears only in the five manifests, the licence and
-    the README, tests included: every other file reads it from marketplace.json."""
+    """The organisation name, in any case, appears only in the five manifests, the licence, the
+    README and each plugin's own README (the install line and the link to the guide), tests
+    included: every other file reads it from marketplace.json."""
     manifests = {".claude-plugin/marketplace.json"}
     manifests.update(rel(p / ".claude-plugin" / "plugin.json") for p in plugin_dirs())
-    allowed = manifests | {"LICENSE", "README.md"}
+    allowed = manifests | {"LICENSE", "README.md"} | {rel(p / "README.md") for p in plugin_dirs()}
     owner = OWNER.lower()
     found: Set[str] = set()
     for path, text in shipped_text(with_tests=True):

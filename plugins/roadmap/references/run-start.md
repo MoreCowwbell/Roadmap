@@ -64,7 +64,8 @@ Then, by the header status:
   file that already validates before anything is spawned, so a planner that finished while no
   session watched is never run twice.
 - `manifest`: a first run; continue at §2.
-- `running`: a resume (§11.2). When the Log holds an `approval asked: <names>` entry with no
+- `running`: a resume (§11.2). Judge the `permission mode` row of §2 first, before anything is
+  relaunched: when it fails, print its line and end the turn. When the Log holds an `approval asked: <names>` entry with no
   `approved <names>` entry after it, the approval record (§2) comes first.
 - `tuning`: a tune round from `/roadmap:tune`. First bring home's trunk up to origin:
   `cd "<home>" && git fetch origin && git merge --ff-only origin/<trunk>`; when the merge refuses
@@ -98,7 +99,9 @@ the window (step 4).
 `gates auto-tick` runs first (§5), so a `slice` gate whose env key is now in `.env` does not
 fail the `gates` row. Print the checks table (name, ok, detail). Add one row yourself:
 `permission mode` — ok only when your session cannot prompt per tool (bypass or auto-approve);
-a mode that can prompt would stall every lead.
+a mode that can prompt would stall every lead. While a slice neither merged nor parked has
+`lead: headless`, it is ok only in bypass mode: that lead is a process in bypass mode, and a
+session in another mode has no leave to start one. The detail then names those slices.
 
 Rows of note:
 - `gates` fails only when the open `slice` gates hold every slice of the wave that could be
@@ -165,9 +168,9 @@ Then, in this order:
    | `gates` | do each gate the detail names, then `/roadmap:status tick <gate>` (only `slice`-kind gates fail this row) |
    | `gh` | `gh auth login` |
    | `policy` | `/roadmap:manifest` |
-   | `wiki` | update the roadwiki plugin (`claude plugin update roadwiki@cowwbell`): the wiki exists but `wiki_compile.py` is not reachable, or has no `find` subcommand, so every planner's search and lead's note command would fail |
+   | `wiki` | update the roadwiki plugin, by the fix its note names: the wiki exists but `wiki_compile.py` is not reachable, or has no `find` subcommand, so every planner's search and lead's note command would fail |
    | `repo <name>` | the fix its note names, typed in that repository: configure `roadmap.trunk` there, commit or move its dirty paths, push or move commits ahead of origin, finish the roadmap live there or park its slices, `gh auth login` there; `home missing and <path> has <trunk> checked out`: check out another branch in `<path>` (`git switch main`), so the run can create the home |
-   | `permission mode` | A run starts agents that cannot stop to ask you before each command. Close this session and start it again with `claude --permission-mode bypassPermissions` in `<home>`, then type `/roadmap:run`. |
+   | `permission mode` | A run starts agents that cannot stop to ask you before each command. Close this session and start it again with `claude --permission-mode bypassPermissions` in `<home>`, then type `/roadmap:run`. In an auto-approve session that only a `headless` slice holds back, say so and name the other way too: on the user's word, change the slice to `lead: agent` (`references/handoff-block.md`, its `lead` rule), then this check again. |
 
 4. **Stop or go on.** Every row passes: go on below. An `ask` row printed: end the turn. A
    reply `yes` in the user's own message runs
@@ -309,7 +312,7 @@ be waiting for its watcher's first poll. Per row and its `flags`:
 - `pr-open` rows go straight to the merge step (§9 step 2 from `pr-check`).
 - `blocked` rows: re-probe the cause the row's `blocked` text names: `pr-check <id>` for a
   dirty tree or the PR's state, the CI rollup through `gh pr checks <number>`, the worktree's
-  presence for `gone` or `mismatch`, `plan-check <id>` for a failed planner. When the cause is
+  presence for `gone` or `mismatch`, `plan-check <id>` for a failed planner, this session's mode for a `headless` slice that needs bypass mode. When the cause is
   gone, `set slice <id> blocked=` (the empty value clears it), make the bookkeeping commit,
   and continue with the slice where its status now says. Otherwise keep it blocked and list
   it in the report with its owner and the line to type. A `blocked` text that only looks

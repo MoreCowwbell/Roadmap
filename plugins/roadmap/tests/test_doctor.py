@@ -214,6 +214,28 @@ def test_versions_name_the_stale_plugin(tmp_path: Path, make_entry: Any) -> None
     assert behind["stale"] == ["roadmap"]
 
 
+def test_versions_differ_freely_away_from_the_home_marketplace(tmp_path: Path, make_entry: Any,
+                                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    """Elsewhere each plugin has a version of its own: no update would ever make the four equal."""
+    listed = entries(tmp_path, make_entry, versions={"roadgit": "ba9876543210"})
+    for entry in listed:
+        entry["id"] = entry["id"].replace("@" + pp.HOME_MARKETPLACE, "@synced")
+    monkeypatch.setattr(pp, "origin", lambda: "synced")
+    monkeypatch.setattr(doctor, "origin", lambda: "synced")
+    found = doctor.check_versions(listed)
+    assert found["ok"] is True and found["fix"] is None and found["versions"]["roadgit"] == "ba9876543210"
+    plugins = doctor.check_plugins([e for e in listed if not e["id"].startswith("contract")])
+    assert plugins["roadgit"] == {"installed": True, "enabled": True, "id": "roadgit@synced", "fix": None}
+    shadowed = {"id": "roadwiki@synced", "version": "unknown", "scope": "synced", "enabled": True, "installPath": "",
+                "noteDetails": [{"type": "synced-plugin-shadowed", "related": "roadwiki@other"}]}
+    installed = make_entry("roadwiki", tmp_path / "roadwiki", version=VERSION)
+    installed["id"] = "roadwiki@other"
+    beside = [e for e in listed if not e["id"].startswith("roadwiki")] + [shadowed, installed]
+    assert doctor.check_plugins(beside)["roadwiki"] == {
+        "installed": True, "enabled": True, "id": "roadwiki@other", "fix": None}
+    assert plugins["contract"]["fix"] == "turn contract on at https://claude.ai/customize/plugins, then restart Claude Code"
+
+
 def test_plugins_from_the_list(tmp_path: Path, make_entry: Any) -> None:
     listed = entries(tmp_path, make_entry, skip=("roadwiki",), codex=False)
     listed[0]["enabled"] = False  # roadmap's own entry does not matter here

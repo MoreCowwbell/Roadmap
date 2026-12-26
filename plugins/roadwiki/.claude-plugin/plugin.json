@@ -5,6 +5,9 @@
   "author": {
     "name": "MoreCowwbell"
   },
+  "icon": "./.claude-plugin/icon.png",
+  "documentationUrl": "https://github.com/MoreCowwbell/Roadmap/tree/main/plugins/roadwiki#readme",
+  "supportUrl": "https://github.com/MoreCowwbell/Roadmap/issues",
   "license": "MIT",
   "skills": [
     "./skills/check",

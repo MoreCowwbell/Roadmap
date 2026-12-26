@@ -41,7 +41,8 @@ say `All checks pass.` Each failure is one line, with the payload's fix after `F
 - Git Bash missing (Windows): `Git Bash is missing; every command roadmap runs needs it. Fix: <fix>.`
 - The plugin list could not be read: `Claude Code could not list its plugins: <error>.`
 - roadgit, roadwiki or contract not installed or disabled: `The <name> plugin is missing or
-  disabled. Fix: <fix>.` The fix is a `claude plugin` command: propose it with `yes`.
+  disabled. Fix: <fix>.` When the fix is a `claude plugin` command, propose it with `yes`; when
+  it names a page on claude.ai, only the user can do it: print the line and go on.
 - The four roadmap plugins at different versions: `The roadmap plugins are at different
   versions (<name> is behind). Fix: <fix>.` Propose the update commands with `yes`.
 - The board did not start, or started and did not answer: `The board did not work: <what

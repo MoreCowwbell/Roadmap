@@ -63,7 +63,9 @@ time, in its own question, and only an answer in the user's own message counts:
 
 - release to main: `/roadmap:done` asks before it merges a trunk into main;
 - merging with a failing check: a roadmap command never does it. The run blocks the slice
-  and the user decides.
+  and the user decides;
+- a `headless` slice: its lead runs commands on this machine without asking. No plan, no agent
+  and no `Recommended:` line sets `lead: headless`; without the user's yes the slice is `agent`.
 
 ## Build autonomy
 

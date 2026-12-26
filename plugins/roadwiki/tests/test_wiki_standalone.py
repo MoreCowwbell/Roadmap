@@ -38,11 +38,12 @@ NOT_FOUND = "wiki linter not found: install the roadwiki plugin"
 
 
 def shipped_files() -> list[Path]:
+    """Every non-test file but the icon, which is an image and holds no text to read."""
     files = []
     for dirpath, dirnames, filenames in os.walk(PLUGIN):
         dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
         files.extend(Path(dirpath) / f for f in filenames)
-    return sorted(files)
+    return sorted(f for f in files if f != PLUGIN / ".claude-plugin" / "icon.png")
 
 
 def load_template(name: str) -> ModuleType:
@@ -110,7 +111,7 @@ def test_template_locator_env_first(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     module = load_template(name)
     cache = tmp_path / "cache" / "market" / "roadwiki" / "abc123" / "scripts"
     cache.mkdir(parents=True)
-    monkeypatch.setenv("CLAUDE_CODE_PLUGIN_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("CLAUDE_CODE_PLUGIN_CACHE_DIR", str(tmp_path))  # the plugins root, not cache/ itself
     monkeypatch.setenv("ROADWIKI_SCRIPTS", str(tmp_path))
     assert module.find_roadwiki_scripts() == tmp_path
     monkeypatch.delenv("ROADWIKI_SCRIPTS")
@@ -121,7 +122,7 @@ def test_template_locator_env_first(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 def test_template_locator_cache_newest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                                        name: str) -> None:
     module = load_template(name)
-    cache = tmp_path / "plugin cache é"
+    cache = tmp_path / "plugins é" / "cache"
     now = 1_900_000_000
 
     def version(plugin: str, ver: str, age: int, orphaned: bool = False) -> Path:
@@ -138,7 +139,7 @@ def test_template_locator_cache_newest(tmp_path: Path, monkeypatch: pytest.Monke
     version("roadwiki", "gone333", 10, orphaned=True)  # superseded copy awaiting cleanup
     version("other", "zzz999", 0)                      # a different plugin's newer scripts
     monkeypatch.delenv("ROADWIKI_SCRIPTS", raising=False)
-    monkeypatch.setenv("CLAUDE_CODE_PLUGIN_CACHE_DIR", str(cache))
+    monkeypatch.setenv("CLAUDE_CODE_PLUGIN_CACHE_DIR", str(cache.parent))
     assert module.find_roadwiki_scripts() == newer
 
 
@@ -183,3 +184,22 @@ def test_init_then_lint_roundtrip(tmp_path: Path) -> None:
                            text=True, encoding="utf-8", env=env, timeout=120)
     assert local.returncode == 0, local.stdout + local.stderr
     assert "0 error(s), 0 warning(s)" in local.stdout
+
+
+@pytest.mark.parametrize("name", ["lint.py", "newnote.py"])
+def test_template_locator_finds_a_synced_copy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    """roadwiki from the user's claude.ai account is found, but an installed copy comes first."""
+    module = load_template(name)
+    monkeypatch.delenv("ROADWIKI_SCRIPTS", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_PLUGIN_CACHE_DIR", raising=False)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    account = tmp_path / "plugins" / "synced" / "an-account"
+    (account / "roadwiki-extra" / "scripts").mkdir(parents=True)  # another plugin
+    assert module.find_roadwiki_scripts() is None
+    synced = account / "roadwiki~g2" / "scripts"
+    synced.mkdir(parents=True)
+    assert module.find_roadwiki_scripts() == synced
+    installed = tmp_path / "plugins" / "cache" / "market" / "roadwiki" / "abc123" / "scripts"
+    installed.mkdir(parents=True)
+    os.utime(installed, (1_000_000_000, 1_000_000_000))
+    assert module.find_roadwiki_scripts() == installed

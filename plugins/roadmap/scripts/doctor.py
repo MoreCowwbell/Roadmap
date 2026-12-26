@@ -34,7 +34,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import settings  # noqa: E402
 from plugin_paths import (  # noqa: E402
-    MARKETPLACE, SIBLINGS, PluginMissing, RoadmapError, claude_executable, cli_entries, config_dir, remember,
+    HOME_MARKETPLACE, SIBLINGS, PluginMissing, RoadmapError, claude_executable, cli_entries, config_dir,
+    install_fix, loaded_id, origin, plugin_id, remember, update_fix,
 )
 
 MIN_PYTHON: Tuple[int, int] = (3, 9)
@@ -52,7 +53,6 @@ INSTALL: Dict[str, str] = {
     "gh": "install the GitHub CLI from https://cli.github.com, then restart Claude Code",
 }
 PLUGIN_INSTALL: Dict[str, str] = {
-    **{name: f"claude plugin install {name}@{MARKETPLACE}" for name in SIBLINGS},
     "superpowers": "claude plugin install superpowers@claude-plugins-official",
     "codex": "claude plugin marketplace add openai/codex-plugin-cc, then claude plugin install codex@openai-codex",
 }
@@ -177,23 +177,24 @@ def _entries_for(entries: List[Dict[str, Any]], plugin_id: str) -> List[Dict[str
 
 
 def check_versions(entries: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """The four plugins of this marketplace at one and the same version. The version most of
-    them share (roadmap's on a tie) is the current one; each other one is stale."""
+    """The four plugins of this origin at one and the same version. The version most of
+    them share (roadmap's on a tie) is the current one; each other one is stale. Only roadmap's own
+    marketplace gives the four one version (its commit); from anywhere else each has its own, so
+    different ones say nothing and the check passes."""
     versions: Dict[str, str] = {}
     for name in OURS:
-        listed = _entries_for(entries, f"{name}@{MARKETPLACE}")
+        listed = _entries_for(entries, plugin_id(name))
         listed.sort(key=lambda entry: entry.get("enabled") is not True)  # the enabled entry first
         if listed:
             versions[name] = str(listed[0].get("version") or "")
-    if len(set(versions.values())) <= 1:
+    if len(set(versions.values())) <= 1 or origin() != HOME_MARKETPLACE:
         return {"ok": True, "versions": versions, "fix": None}
     counts = Counter(versions.values())
     top = max(counts.values())
     leaders = [v for v, n in counts.items() if n == top]
     current = versions["roadmap"] if "roadmap" in versions and versions["roadmap"] in leaders else leaders[0]
     stale = [name for name in OURS if name in versions and versions[name] != current]
-    steps = ", then ".join(f"claude plugin update {name}@{MARKETPLACE}" for name in stale)
-    return {"ok": False, "versions": versions, "stale": stale, "fix": f"{steps}, then restart Claude Code"}
+    return {"ok": False, "versions": versions, "stale": stale, "fix": update_fix(*stale)}
 
 
 def check_permission_mode() -> Dict[str, Any]:
@@ -212,21 +213,24 @@ def _entries_named(entries: List[Dict[str, Any]], name: str) -> List[Dict[str, A
 
 def check_plugins(entries: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
     """roadmap's siblings, superpowers (required) and codex (optional), from the plugin list.
-    The siblings count only from this marketplace; superpowers and codex from any marketplace
+    The siblings count only from roadmap's own origin (or the installed copy that replaces a synced
+    one); superpowers and codex from any marketplace
     (`superpowers@<any>`), so a copy installed elsewhere is never proposed a second time. With
     no copy at all, the fix installs the official one."""
-    ids = {**{name: f"{name}@{MARKETPLACE}" for name in SIBLINGS}, **OTHER_IDS}
+    ids = {**{name: loaded_id(entries, name) for name in SIBLINGS}, **OTHER_IDS}
     out: Dict[str, Dict[str, Any]] = {}
-    for name, plugin_id in ids.items():
+    for name, wanted in ids.items():
         if name in OTHER_IDS:
             listed = _entries_named(entries, name)
-            plugin_id = str(listed[0]["id"]) if listed else plugin_id
+            wanted = str(listed[0]["id"]) if listed else wanted
+            install = PLUGIN_INSTALL[name]
         else:
-            listed = _entries_for(entries, plugin_id)
+            listed = _entries_for(entries, wanted)
+            install = install_fix(name)
         installed = bool(listed)
         enabled = any(entry.get("enabled") is True for entry in listed)
-        fix = None if enabled else (f"claude plugin enable {plugin_id}" if installed else PLUGIN_INSTALL[name])
-        out[name] = {"installed": installed, "enabled": enabled, "id": plugin_id, "fix": fix}
+        fix = None if enabled else (f"claude plugin enable {wanted}" if installed else install)
+        out[name] = {"installed": installed, "enabled": enabled, "id": wanted, "fix": fix}
     return out
 
 

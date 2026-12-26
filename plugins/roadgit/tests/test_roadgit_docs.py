@@ -56,7 +56,7 @@ def _shipped_files() -> list[Path]:
         parts = path.relative_to(PLUGIN).parts
         if not path.is_file() or "tests" in parts or "__pycache__" in parts:
             continue
-        if path.suffix == ".pyc":
+        if path.suffix == ".pyc" or parts == (".claude-plugin", "icon.png"):  # the one image, no text
             continue
         files.append(path)
     return files

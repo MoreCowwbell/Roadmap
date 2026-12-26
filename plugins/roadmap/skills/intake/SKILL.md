@@ -87,7 +87,7 @@ installation`. `<trunk>` below is the trunk `git config roadmap.trunk` names. In
 resume (Re-entry), `STATE status` returns `standing_go.on` true. Under it, follow the rule in
 `references/rules.md` ("The standing go"): each question below that carries a `Recommended:`
 line is answered with it, one line is logged with `go took --from <file>` for each answer
-taken, and every other question is asked. Before `init` there is no state file: keep the go
+taken, and every other question is asked. A question that offers `lead: headless` is always asked. Before `init` there is no state file: keep the go
 and the answers in chat, and §5 step 4 writes them. `/roadmap:ask` ends it.
 
 Then check that this is a GitHub repository, before any other work:
@@ -350,7 +350,9 @@ context's line cap.
    language. The question that settles the gates says of each gate whose `ready_when` is
    `status:released` that it is done after the release, and why; a no gives it another
    `ready_when`. Never ask about concurrency; it is derived. A question about how a slice behaves
-   waits for §6: say `That is a decision for <title>; we settle it in a moment.` Then ask once:
+   waits for §6: say `That is a decision for <title>; we settle it in a moment.` A question that
+   offers `lead: headless` says what a yes means: that slice's lead runs as a separate `claude -p`
+   process in bypass mode, so it runs commands on this machine without asking. Then ask once:
    `Gates that hold the release? Recommended: none`
    Recommend a release gate only when a slice's done-when names a visual or production check.
    Its check names what the preview of the trunk `<trunk>` shows at the review, with the data
@@ -417,7 +419,8 @@ the order `roadmap_state.py screens` lists them (wave, then dependencies first).
    message, each with `Recommended:`.
 2. Write `<scratchpad>/new-slices.json` in the triage shape of §5 step 1: `{"slices": [...]}`
    with the new slice's `id`, `title`, `description`, `lane`, `depends_on`, `plan_after`,
-   `size`, `lead`, `context` and `open_questions`, plus `"gates": [...]` when it needs one
+   `size`, `lead` (`agent`, unless the user said yes to `headless` when asked as in §5 step 2),
+   `context` and `open_questions`, plus `"gates": [...]` when it needs one
    (each with its `ready_when`, as in §5 step 1).
    Add the same items to `<scratchpad>/triage.json`, so §7's `todo add` covers them.
 3. Run:

@@ -1,9 +1,12 @@
 {
   "name": "roadmap",
-  "description": "Phased parallel builds in three typed commands. /roadmap:intake is the scoping chat: scope, the trunk and home, the cut, then every slice's decisions, one question at a time, with the board open from the cut; its go runs /roadmap:setup, which does the repo work, confirms the slice screens and plans the slices in parallel up to the manifest's approval line. /roadmap:run builds every slice in its own git worktree, integrates, compiles the repo wiki, removes the worktrees it created and stops at merged. /roadmap:done is the whole close: one release question for every trunk, the closing commit carried to main by the release, the main checkout pulled, the roadmap closed, then the prod tag move offered. /roadmap:tune adds a tuning round on the same board; /roadmap:next says where a roadmap stands and what to type, from any checkout; /roadmap:plan is the sit-in session for a slice; /roadmap:manifest re-derives the manifest; /roadmap:status redraws the map. State lives in docs/roadmap/<slug>.md on the trunk and the user's own steps in docs/roadmap/<slug>.you.md; a local read-only dashboard shows the run.",
+  "description": "Plan a large to-do list once with /roadmap:intake, then /roadmap:run builds it with parallel agents in git worktrees, each slice planned, reviewed and merged, and /roadmap:done releases it. A local dashboard shows the run.",
   "author": {
     "name": "MoreCowwbell"
   },
+  "icon": "./.claude-plugin/icon.png",
+  "documentationUrl": "https://github.com/MoreCowwbell/Roadmap/tree/main/plugins/roadmap#readme",
+  "supportUrl": "https://github.com/MoreCowwbell/Roadmap/issues",
   "license": "MIT",
   "dependencies": [
     "roadgit",

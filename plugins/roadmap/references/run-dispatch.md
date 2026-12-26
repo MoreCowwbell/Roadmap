@@ -53,6 +53,10 @@ dispatch again. Any other `repo <name>` reason is a stop for that slice (§15).
 
 ## 7. Leads — lease first, then launch
 
+A `lead: headless` slice gets a lease, a launch or a relaunch only when this session itself runs
+in bypass mode. In any other mode start no lead for it, neither kind: it is a stop for that slice
+(§15), with the `permission mode` fix of §2.
+
 1. **Lease.** `STATE set slice <id> lead-id=lead-<id>`, then
    `STATE launched <id>`, and the bookkeeping commit. `launched` writes which Claude
    Code process leased the lead (this session's), so a later `relaunch` can tell this session's

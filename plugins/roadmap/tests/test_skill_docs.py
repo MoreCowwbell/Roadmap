@@ -172,7 +172,7 @@ def test_template_placeholders_are_known(name: str) -> None:
             "repo_block", "repo_line", "repo_path", "repo_trunk", "state",
             "implementer_model", "reviewer_model", "evaluator_model", "plan_check_model",
             "implementer_agent", "implementer_tools_clause", "tools_line", "owning_home", "look_at", "report_path", "early_reads",
-            "recheck_files", "recheck_commits", "answers_path",
+            "recheck_files", "recheck_commits", "answers_path", "lead",
         }
         assert allowed == set(rs.KICKOFF_KEYS), "kickoff_vars and this list drifted apart"
         assert identifiers <= allowed, identifiers - allowed
@@ -181,7 +181,7 @@ def test_template_placeholders_are_known(name: str) -> None:
             "context", "owned_elsewhere", "dep_provides", "wiki_rule", "blocking_gates", "codex_line",
             "spec_path", "plan_path", "handoff_ref", "id", "title", "size", "slug", "home", "trunk",
             "state_file", "git_rules", "repo_line", "repo_path", "repo_trunk", "repo_name", "state",
-            "plan_check_model", "tools_line", "report_path", "early_reads",
+            "plan_check_model", "tools_line", "report_path", "early_reads", "lead",
         }
         assert identifiers <= planner, identifiers - planner
 
@@ -1393,6 +1393,44 @@ def test_no_headless_line_takes_an_agent_type() -> None:
             for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
             if "claude -p " in line and ("subagent_type" in line or "--agent" in line)]
     assert not hits, hits
+
+
+def test_bypass_mode_is_never_started_from_a_session_without_it() -> None:
+    """A headless planner starts only from a session in bypass mode, and intake says what a headless
+    slice means before the user agrees to one."""
+    planning = flat_text(reference("planning.md"))
+    rule = "Lead `headless`: only when this session itself runs in bypass mode. In any other mode, launch its planner as for lead `agent`"
+    assert planning.count(rule) == 1 and planning.index(rule) < planning.index("claude -p --model <roles.planner>")
+    assert "(headless: `--out`" not in planning, "a re-check and an early planner follow step 3's rule"
+    assert planning.count("where step 3 launches") == 2
+    intake = flat_text(skill_text("intake"))
+    assert ("A question that offers `lead: headless` says what a yes means: that slice's lead runs as a separate"
+            " `claude -p` process in bypass mode, so it runs commands on this machine without asking.") in intake
+
+
+def test_headless_lead_needs_the_users_yes_and_a_bypass_session() -> None:
+    """The row holds the user's answer; no plan writes it. A headless lead starts only from a session in
+    bypass mode, checked before the lease: a refusal after it would leave a `building` row with no lead."""
+    planning = flat_text(reference("planning.md"))
+    assert "`STATE set slice <id> plan=<plan> size=<size> lead-id= blocked=`" in planning
+    assert "lead=<lead>" not in planning
+    assert "`lead` is `$lead`, the user's answer" in flat_text(reference("plan-kickoff.md"))
+    assert "so no plan chooses it" in flat_text(reference("handoff-block.md"))
+    assert "- a `headless` slice: its lead runs commands" in flat_text(reference("rules.md"))
+    start = flat_text(run_file("run-start.md"))
+    assert ("While a slice neither merged nor parked has `lead: headless`, it is ok only in bypass mode") in start
+    launch = flat_text(section(run_file("run-dispatch.md"), "## 7. Leads — lease first, then launch"))
+    rule = "A `lead: headless` slice gets a lease, a launch or a relaunch only when this session itself runs in bypass mode."
+    assert launch.index(rule) < launch.index("`STATE set slice <id> lead-id=lead-<id>`")
+    # every way back into a run passes the same check: a resume never reaches §2
+    assert ("`running`: a resume (§11.2). Judge the `permission mode` row of §2 first, before anything is relaunched:"
+            " when it fails, print its line and end the turn.") in start
+    run = flat_text(skill_text("run"))
+    assert "- a headless slice outside bypass mode (§7);" in run
+    # a standing go does not answer it, and a mismatched plan has a way on
+    assert "A question that offers `lead: headless` is always asked." in flat_text(skill_text("intake"))
+    assert "a `headless` slice, and every question that has no recommended answer" in flat_text(skill_text("go"))
+    assert "`ok: false` with a `handoff lead` problem: the row decides" in planning
 
 
 def test_agent_types_named_only_at_their_launch_sites() -> None:
@@ -5585,7 +5623,7 @@ def test_planning_boundary_rechecks_and_waits_for_a_running_planner() -> None:
         "`STATE kickoff recheck <id> --prompt-to <runfiles>/recheck-<id>.md`",
         "`STATE agent end plan-<id> --outcome done|blocked --from <reply file>`", "`STATE plan-check <id>`",
         "`STATE recheck <id> --verdict rechecked`", "`STATE set slice <id> lead-id= --blocked-from \"<scratchpad>/blocked-<id>.txt\"`",
-        "`STATE recheck <id> --verdict blocked`", "then make the bookkeeping commit, as step 5.4.")]
+        "`STATE recheck <id> --verdict blocked`", "then make the bookkeeping commit, as step 5.5")]
     assert order == sorted(order), order
     assert ("and nothing else: never `STATE report --kind planner`, which would write `codex <id>: off` over the"
             " slice's real review result") in second
@@ -5745,7 +5783,7 @@ def test_run_stop_list_names_the_thrashing_stop() -> None:
     assert "or the option `compact_window` before that" in stops
     assert "or start the session with fewer tools and skills loaded; then type `/roadmap:run` again." in stops
     # the stop list and the never list stand in the core whole
-    assert len([line for line in core_section("15").splitlines() if line.startswith("- a")]) == 11, "the stop list"
+    assert len([line for line in core_section("15").splitlines() if line.startswith("- a")]) == 12, "the stop list"
     never = core_section("16")
     assert len([line for line in never.splitlines() if line.startswith("- ")]) == 12, never
 

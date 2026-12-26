@@ -339,3 +339,12 @@ def test_compact_window_invalid_is_reported_and_treated_as_off(value: str, monke
                                  " 100000")
     assert st._parse_pair("compact_window= Off ") == ("compact_window", "off")
     assert st._parse_pair("compact_window=300000") == ("compact_window", "300000")
+
+
+def test_options_are_read_under_this_copys_own_id(monkeypatch: pytest.MonkeyPatch, _nothing_set: Path) -> None:
+    """A copy that claude.ai synced, or one from another marketplace, stores its options under its own id."""
+    monkeypatch.setattr(st, "plugin_id", lambda name: f"{name}@synced")
+    _store(_nothing_set, {"top_tier": "third"})
+    assert st.stored_options() == {}, "another copy's options are not this one's"
+    _store(_nothing_set, {"top_tier": "third"}, plugin="roadmap@synced")
+    assert st.stored_options() == {"top_tier": "third"}

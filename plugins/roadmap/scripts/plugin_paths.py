@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Where roadmap finds its sibling plugins, its data folder and the Claude config folder.
 
+origin()
+    The part after ``@`` in this copy's plugin id, read from where it runs: the marketplace it was
+    installed from, or ``synced`` for a copy that claude.ai brought (Anthropic's plugin directory).
 plugin_root(name)
-    The folder of the sibling plugin ``<name>@cowwbell`` (roadgit, roadwiki, contract), the one
+    The folder of the sibling plugin ``<name>@<origin>`` (roadgit, roadwiki, contract), the one
     the session loads. Order: env ``ROADMAP_PLUGIN_<NAME>`` (tests); a cached answer in
     ``<data>/plugin-paths.json`` younger than CACHE_TTL_S whose path still exists; else
     ``claude plugin list --json``, the authority, whose enabled entry gives ``readFromFolder``
@@ -33,7 +36,9 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-MARKETPLACE = "cowwbell"
+HOME_MARKETPLACE = "cowwbell"
+SYNCED = "synced"  # the origin Claude Code gives every plugin of the user's claude.ai account
+SYNCED_PAGE = "https://claude.ai/customize/plugins"
 CACHE_FILE = "plugin-paths.json"
 CACHE_TTL_S = 600
 CLI_TIMEOUT_S = 60
@@ -49,13 +54,65 @@ class RoadmapError(RuntimeError):
     """Raised when the script cannot produce a usable answer."""
 
 
+# --------------------------------------------------------------------------
+# where this copy comes from
+# --------------------------------------------------------------------------
+
+
+def _origin_of(root: Path) -> str:
+    """The origin of a roadmap copy at `root`. The layouts, as Claude Code keeps them:
+    `plugins/cache/<marketplace>/roadmap/<version>` and `plugins/synced/<account>/roadmap[~g<n>]`.
+    A copy loaded in place is named by the nearest marketplace.json above it, looked for before
+    `synced`, so a checkout in a folder of that name is not taken for one."""
+    above = root.parents
+    if len(above) > 2 and above[0].name == "roadmap" and above[2].name == "cache":
+        return above[1].name
+    for folder in list(above)[:3]:
+        try:
+            data = json.loads((folder / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        name = data.get("name") if isinstance(data, dict) else None
+        if isinstance(name, str) and name:
+            return name
+    if len(above) > 1 and above[1].name == SYNCED:
+        return SYNCED
+    return HOME_MARKETPLACE
+
+
+def origin() -> str:
+    return _origin_of(Path(__file__).resolve().parents[1])
+
+
+def plugin_id(name: str) -> str:
+    """The id of roadmap or a sibling, `<name>@<origin>`: the four come from one place."""
+    return f"{name}@{origin()}"
+
+
+def install_fix(name: str) -> str:
+    """How the user gets a missing sibling. A synced plugin has no install command."""
+    if origin() == SYNCED:
+        return f"turn {name} on at {SYNCED_PAGE}, then restart Claude Code"
+    return f"claude plugin install {plugin_id(name)}"
+
+
+def update_fix(*names: str, restart: bool = True) -> str:
+    """How the user brings plugins of this origin up to date. `restart` False leaves the restart out
+    where the scripts alone need the update; a synced plugin always needs it, that is what fetches it."""
+    if origin() == SYNCED:
+        return "restart Claude Code, which fetches the current plugins from claude.ai"
+    steps = [f"claude plugin update {plugin_id(name)}" for name in names]
+    return ", then ".join(steps + ["restart Claude Code"] if restart else steps)
+
+
 class PluginMissing(Exception):
     """A sibling plugin is not installed or is disabled; the message is the user's one line."""
 
     def __init__(self, name: str) -> None:
-        super().__init__(
-            f"The {name} plugin is not installed or is disabled. Fix: claude plugin install {name}@{MARKETPLACE}"
-        )
+        fix = install_fix(name)
+        if origin() == SYNCED:  # on at claude.ai, it can still be disabled on this machine
+            fix += f"; when it is on there, run claude plugin enable {plugin_id(name)}"
+        super().__init__(f"The {name} plugin is not installed or is disabled. Fix: {fix}")
         self.name = name
 
 
@@ -178,7 +235,7 @@ def _cached(entry: Any) -> Optional[Path]:
     folder = Path(path)
     if not folder.is_dir():
         return None
-    if entry.get("source") != "readFromFolder" and folder.name != version:
+    if entry.get("source") not in ("readFromFolder", SYNCED) and folder.name != version:
         return None
     return folder
 
@@ -207,9 +264,26 @@ def _cli_entries(exe: str) -> List[Dict[str, Any]]:
     return [entry for entry in data if isinstance(entry, dict)]
 
 
+def loaded_id(entries: List[Dict[str, Any]], name: str) -> str:
+    """The id under which sibling `name` loads: `<name>@<origin>`, except that a copy installed from
+    a marketplace wins over the synced one. The listing then shows the synced entry enabled, with an
+    empty installPath and a `synced-plugin-shadowed` note that names the copy in use."""
+    wanted = plugin_id(name)
+    for entry in entries:
+        if entry.get("id") != wanted or entry.get("enabled") is not True:
+            continue
+        details = entry.get("noteDetails")
+        for note in details if isinstance(details, list) else []:
+            if isinstance(note, dict) and note.get("type") == "synced-plugin-shadowed":
+                related = note.get("related")
+                if isinstance(related, str) and related.startswith(f"{name}@"):
+                    return related
+    return wanted
+
+
 def _enabled_entry(entries: List[Dict[str, Any]], name: str) -> Optional[Dict[str, Any]]:
-    """The first enabled entry for `<name>@cowwbell` (it may be listed at user and project scope)."""
-    wanted = f"{name}@{MARKETPLACE}"
+    """The first enabled entry of the sibling's loaded id (it may be listed at user and project scope)."""
+    wanted = loaded_id(entries, name)
     for entry in entries:
         if entry.get("id") == wanted and entry.get("enabled") is True:
             return entry
@@ -235,6 +309,8 @@ def _answer(entries: List[Dict[str, Any]], name: str) -> Optional[Dict[str, Any]
     raw = folder if source == "readFromFolder" else entry.get("installPath")
     if not isinstance(raw, str) or not raw or not Path(raw).is_dir():
         return None
+    if source == "installPath" and entry.get("scope") == SYNCED:
+        source = SYNCED  # its folder is named after the plugin, not after its version
     return {"path": raw, "version": str(entry.get("version") or ""), "checked": time.time(), "source": source}
 
 

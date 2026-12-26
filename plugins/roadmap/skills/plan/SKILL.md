@@ -163,7 +163,11 @@ second time.
 Write the handoff block last, with the Codex review already done (or skipped), because writing
 it is what makes `plan-check` pass. Append the block from `references/handoff-block.md` as the
 plan's last section, every key filled (`none` for empty lists; `provides` names what this slice
-exports for others, or `none`; `external` names what it changes outside the repo, or `none`).
+exports for others, or `none`; `external` names what it changes outside the repo, or `none`; `lead`
+repeats the slice's row, whatever you think of it).
+When the slice looks too big for one worktree session, say so in one line, with what the other
+value means: `To build it headless (a separate claude -p process in bypass mode, which runs
+commands on this machine without asking), tell the session that keeps orchestrating.`
 `files-owned` is the union of the plan's Create/Modify paths as globs. Validate:
 
 ```

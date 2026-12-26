@@ -69,8 +69,8 @@ Then say in plain words what it covers, in at most four lines:
    roadmap's merge for the run.
 3. It never types the next command for the user. In planning it is not the build approval:
    typing `/roadmap:run` stays the user's.
-4. It still asks: the release, the prod move, manual gates, the trunk, and every question that
-   has no recommended answer.
+4. It still asks: the release, the prod move, manual gates, the trunk, a `headless` slice, and
+   every question that has no recommended answer.
 
 When `/roadmap:intake`, `/roadmap:setup`, `/roadmap:plan`, `/roadmap:tune` or `/roadmap:run` was
 under way in this session when go was typed, go on with that command: its next question is

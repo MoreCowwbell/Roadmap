@@ -501,3 +501,79 @@ def test_paths_with_space_and_accent(tmp_path: Path, monkeypatch: pytest.MonkeyP
     shutil.rmtree(sibling)
     out = _run(scripts / "roadmap_state.py", repo, _env(PATH=str(base / "empty-bin")), "--data", str(data), "status")
     assert out.returncode == 1 and out.stderr.strip() == MISSING_ROADGIT, out
+
+
+# --------------------------------------------------------------------------
+# where this copy comes from
+# --------------------------------------------------------------------------
+
+
+def _roadmap_copy(root: Path, tag: str) -> ModuleType:
+    """plugin_paths.py imported from a roadmap copy at `root`, as a session loads it from there."""
+    (root / "scripts").mkdir(parents=True)
+    shutil.copy2(SCRIPTS / "plugin_paths.py", root / "scripts" / "plugin_paths.py")
+    return _load_copy(root / "scripts", tag)
+
+
+def test_origin_is_read_from_where_the_copy_lies(tmp_path: Path) -> None:
+    plugins = tmp_path / "cfg" / "plugins"
+    installed = _roadmap_copy(plugins / "cache" / "other-place" / "roadmap" / "0123456789ab", "installed")
+    assert installed.origin() == "other-place" and installed.plugin_id("roadgit") == "roadgit@other-place"
+    assert installed.install_fix("contract") == "claude plugin install contract@other-place"
+    assert installed.update_fix("roadgit", "roadmap") == (
+        "claude plugin update roadgit@other-place, then claude plugin update roadmap@other-place,"
+        " then restart Claude Code")
+    assert installed.update_fix("roadwiki", restart=False) == "claude plugin update roadwiki@other-place"
+    for n, folder in enumerate(("roadmap", "roadmap~g2")):  # Claude Code adds ~g<n> when it replaces a synced copy
+        synced = _roadmap_copy(plugins / "synced" / "an-account" / folder, f"synced{n}")
+        assert synced.origin() == "synced" and synced.plugin_id("roadgit") == "roadgit@synced"
+        assert synced.install_fix("contract") == (
+            "turn contract on at https://claude.ai/customize/plugins, then restart Claude Code")
+        assert "claude plugin" not in synced.update_fix("roadgit", restart=False), "a synced plugin has no update command"
+        missing = str(synced.PluginMissing("roadgit"))
+        assert "Fix: turn roadgit on at " in missing and missing.endswith("run claude plugin enable roadgit@synced")
+    moved = _roadmap_copy(tmp_path / "claude-plugins" / "synced" / "an-account" / "roadmap", "moved")
+    assert moved.origin() == "synced", "the plugins folder may be a link to a folder of another name"
+
+
+def test_origin_of_a_copy_loaded_in_place(tmp_path: Path) -> None:
+    """Loaded from its marketplace's own folder: the marketplace file names it, this checkout's included.
+    A checkout that lies under a folder named `cache` is no install; without a file, the home marketplace."""
+    repo = tmp_path / "cache" / "work"
+    copy = _roadmap_copy(repo / "plugins" / "roadmap", "in_place")
+    assert copy.origin() == pp.HOME_MARKETPLACE
+    (repo / ".claude-plugin").mkdir()
+    (repo / ".claude-plugin" / "marketplace.json").write_text('{"name": "a-fork"}', encoding="utf-8")
+    assert copy.origin() == "a-fork"
+    named = tmp_path / "synced"  # a checkout in a folder of that name
+    (named / ".claude-plugin").mkdir(parents=True)
+    (named / ".claude-plugin" / "marketplace.json").write_text('{"name": "a-fork"}', encoding="utf-8")
+    assert _roadmap_copy(named / "plugins" / "roadmap", "in_place_synced").origin() == "a-fork"
+    assert pp.origin() == pp.HOME_MARKETPLACE
+
+
+def test_synced_sibling_is_found_and_its_answer_cached(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                       fake_claude: Any, make_entry: Any) -> None:
+    """The listing as Claude Code 2.1.358 prints it for synced plugins: scope `synced`, version `unknown`, a
+    folder not named after the version. The same plugin from a marketplace is taken only when the
+    listing says that it is the copy that loads: the synced entry then has no path and names it."""
+    account = tmp_path / "cfg" / "plugins" / "synced" / "an-account"
+    copy = _roadmap_copy(account / "roadmap", "synced_sibling")
+    sibling = account / "roadgit~g2"
+    sibling.mkdir()
+    market = _install(tmp_path / "cfg", "roadgit", "0123456789ab")
+    entry = {"id": "roadgit@synced", "version": "unknown", "scope": "synced", "enabled": True,
+             "installPath": str(sibling)}
+    fake = fake_claude(tmp_path / "bin", [make_entry("roadgit", market), entry]).install(monkeypatch)
+    assert copy.plugin_root("roadgit") == sibling and copy.plugin_root("roadgit") == sibling
+    assert len(fake.calls()) == 1, "the second lookup reads the cache"
+    fake.set_entries([make_entry("roadgit", market), {**entry, "enabled": False}])
+    with pytest.raises(copy.PluginMissing):
+        copy.plugin_root("roadgit", refresh=True)
+    shadowed = {**entry, "installPath": "", "noteDetails": [
+        {"type": "synced-plugin-shadowed", "related": "roadgit@cowwbell"}]}
+    fake.set_entries([shadowed, make_entry("roadgit", market)])
+    assert copy.plugin_root("roadgit", refresh=True) == market and copy.plugin_root("roadgit") == market
+    fake.set_entries([shadowed, {**make_entry("roadgit", market), "enabled": False}])
+    with pytest.raises(copy.PluginMissing):
+        copy.plugin_root("roadgit", refresh=True)

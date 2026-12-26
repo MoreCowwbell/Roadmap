@@ -3,7 +3,7 @@
 
 Per key, the first layer that has it wins: env ``ROADMAP_SETTINGS`` (the path of a JSON object;
 tests), env ``CLAUDE_PLUGIN_OPTION_<KEY>`` (key upper-cased; what the harness passes a hook),
-the stored plugin options (``pluginConfigs["roadmap@cowwbell"].options`` in
+the stored plugin options (``pluginConfigs["roadmap@<origin>"].options`` in
 ``<config dir>/settings.json``, written by ``claude plugin configure``), then DEFAULTS. A
 missing or unreadable file is no layer, never an error.
 """
@@ -17,9 +17,8 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from plugin_paths import MARKETPLACE, RoadmapError, claude_executable, config_dir
+from plugin_paths import RoadmapError, claude_executable, config_dir, plugin_id
 
-PLUGIN_ID = f"roadmap@{MARKETPLACE}"
 DEFAULTS: Dict[str, str] = {
     "worktree_root": "~/worktrees", "top_tier": "top", "builder_tier": "second", "memory_command": "",
     "lean_agents": "on", "compact_window": "250000",
@@ -53,7 +52,7 @@ def _known(values: Any) -> Dict[str, str]:
 def stored_options() -> Dict[str, str]:
     """The values `claude plugin configure` stored for roadmap."""
     configs = _json_object(config_dir() / "settings.json").get("pluginConfigs")
-    plugin = configs.get(PLUGIN_ID) if isinstance(configs, dict) else None
+    plugin = configs.get(plugin_id("roadmap")) if isinstance(configs, dict) else None
     return _known(plugin.get("options") if isinstance(plugin, dict) else None)
 
 
@@ -128,7 +127,7 @@ SET_OPTIONS: Dict[str, Tuple[str, ...]] = {
     "lean_agents": ("on", "off"),
 }
 CONFIGURE_TIMEOUT_S = 60
-STORE_NOTE = (f'stored values live in <config dir>/settings.json under pluginConfigs["{PLUGIN_ID}"].options;'
+STORE_NOTE = (f'stored values live in <config dir>/settings.json under pluginConfigs["{plugin_id("roadmap")}"].options;'
               " env means a CLAUDE_PLUGIN_OPTION_<KEY> variable or the ROADMAP_SETTINGS test file")
 
 
@@ -203,7 +202,7 @@ def _parse_pair(pair: str) -> Tuple[str, str]:
 
 def settings_set(pairs: List[str]) -> Dict[str, Any]:
     """`settings set KEY=VALUE...`: every pair is checked before anything is written, then all
-    of them go to `claude plugin configure roadmap@cowwbell --values-stdin`, which keeps the
+    of them go to `claude plugin configure roadmap@<origin> --values-stdin`, which keeps the
     keys left out. The scripts read the new values at once; the skills and hooks of a running
     session only after Claude Code restarts."""
     if not pairs:
@@ -215,10 +214,11 @@ def settings_set(pairs: List[str]) -> Dict[str, Any]:
     exe = claude_executable()
     if exe is None:
         raise RoadmapError("Claude Code's `claude` command is not on PATH. Fix: run this from a Claude Code session")
-    command = f"claude plugin configure {PLUGIN_ID} --values-stdin"
+    own_id = plugin_id("roadmap")
+    command = f"claude plugin configure {own_id} --values-stdin"
     try:
         proc = subprocess.run(
-            [exe, "plugin", "configure", PLUGIN_ID, "--values-stdin"], input=json.dumps(values),
+            [exe, "plugin", "configure", own_id, "--values-stdin"], input=json.dumps(values),
             capture_output=True, encoding="utf-8", errors="replace", timeout=CONFIGURE_TIMEOUT_S,
         )
     except subprocess.TimeoutExpired:

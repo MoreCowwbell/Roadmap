@@ -1,10 +1,13 @@
 {
   "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
   "name": "roadgit",
-  "description": "State-aware git ladder: /roadgit takes the single next step (commit, push, PR, merge on confirmation, fast-forward the trunk) against the configured trunk (git config roadmap.trunk, main otherwise); /roadgit:go climbs the whole ladder with the merge pre-approved; /roadgit:release merges the trunk into main on confirmation, the only path to main in a trunk repo; /roadgit:vtag cuts a two-part V-tag; /roadgit:prod moves the prod tag; /roadgit:integrate merges parallel worktree branches onto one integration branch and, once the trunk has the work, removes the merged worktrees. Never deletes branches.",
+  "description": "Takes the next git step for you: commit, push, pull request, merge when you say yes. Also releases a trunk to main, tags versions, and merges parallel worktree branches once their work is ready.",
   "author": {
     "name": "MoreCowwbell"
   },
+  "icon": "./.claude-plugin/icon.png",
+  "documentationUrl": "https://github.com/MoreCowwbell/Roadmap/tree/main/plugins/roadgit#readme",
+  "supportUrl": "https://github.com/MoreCowwbell/Roadmap/issues",
   "license": "MIT",
   "skills": [
     "./skills/roadgit",

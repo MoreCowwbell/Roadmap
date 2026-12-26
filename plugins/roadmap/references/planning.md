@@ -46,8 +46,8 @@ per session): kickoffs and reports go there, and the orchestrator never reads a 
         plan is picked up, run `STATE recheck <id>`. `stands: true` wrote
         `early plan <id>: stands`: nothing more. `stands: false` wrote nothing and lists the
         changed files: run `STATE agent start plan-<id> --role planner --subject <id>`, then
-        `STATE kickoff recheck <id> --prompt-to <runfiles>/recheck-<id>.md` (headless: `--out`
-        in place of `--prompt-to`, launched as the planner is), and launch the re-check agent as
+        `STATE kickoff recheck <id> --prompt-to <runfiles>/recheck-<id>.md` (where step 3
+        launches this planner headless: `--out` in place of `--prompt-to`), and launch the re-check agent as
         step 3 launches a planner, with the same model and agent type. When it reports (its reply
         file as step 5.1 says, a reply that holds the block included), run
         `STATE agent end plan-<id> --outcome done|blocked --from <reply file>` and nothing else:
@@ -57,7 +57,8 @@ per session): kickoffs and reports go there, and the orchestrator never reads a 
         `STATE recheck <id> --verdict rechecked`. A refused report, `blocked`, or `ok: false`:
         write its `concerns` with the Write tool to `<scratchpad>/blocked-<id>.txt` and
         run `STATE set slice <id> lead-id= --blocked-from "<scratchpad>/blocked-<id>.txt"`, then
-        `STATE recheck <id> --verdict blocked`, then make the bookkeeping commit, as step 5.4.
+        `STATE recheck <id> --verdict blocked`, then make the bookkeeping commit, as step 5.5
+        (a `handoff lead` problem is settled by step 5.4 first).
         A `recheck` refusal saying a waited-on slice is not on the trunk yet is not a stop: the
         wave has not landed; re-check after it lands.
      All of this comes before step 6.
@@ -81,7 +82,10 @@ per session): kickoffs and reports go there, and the orchestrator never reads a 
    - Lead `agent`: run `STATE kickoff planner <id> --prompt-to <runfiles>/plan-<id>.md` and launch
      `Agent({name: "plan-<id>", prompt: <its prompt>})`, with the `prompt` of its JSON: one line
      that names the file.
-   - Lead `headless`: run `STATE kickoff planner <id> --out <runfiles>/plan-<id>.md`,
+   - Lead `headless`: only when this session itself runs in bypass mode. In any other mode,
+     launch its planner as for lead `agent`: the user has not given this session leave to start
+     an agent that never asks, and the planner needs none. This changes the planner's launch only, not the slice's `lead`.
+     In bypass mode, run `STATE kickoff planner <id> --out <runfiles>/plan-<id>.md`,
      then Bash with `run_in_background`:
      `cd "<home>" && claude -p --model <roles.planner> --permission-mode bypassPermissions < "<runfiles>/plan-<id>.md" > "<runfiles>/plan-<id>.out"`.
      When `roles.planner` is null, leave the flag out. Its completion notification stands in
@@ -131,8 +135,8 @@ per session): kickoffs and reports go there, and the orchestrator never reads a 
       `wiki planner <id>: <value>`. A sit-in slice has no reply: skip to the next step.
    2. Run `STATE plan-check <id>`.
    3. Report `status: done` and `ok: true`: run
-      `STATE set slice <id> plan=<plan> size=<size> lead=<lead> lead-id= blocked=`
-      with `plan`, `size` and `lead` from the `plan-check` payload. The empty `lead-id` ends the
+      `STATE set slice <id> plan=<plan> size=<size> lead-id= blocked=`
+      with `plan` and `size` from the `plan-check` payload. The empty `lead-id` ends the
       planner's lease; run sets the lead's own at dispatch. Then, from home on the trunk:
       `git add <spec> <plan> docs/roadmap && git commit -m "Update roadmap <slug>" && STATE trunk push`,
       with `<spec>` and `<plan>` from the same payload. After the commit, when `STATE screens`
@@ -140,12 +144,16 @@ per session): kickoffs and reports go there, and the orchestrator never reads a 
       boundary (a `recheck` refusal saying the slice's wave has not come, or that a waited-on
       slice is not on the trunk yet, is not a stop: step 3 re-checks it at the boundary). When its `verdict` is `blocked`, the plan was
       made again after the block: run `STATE recheck <id> --verdict rechecked`.
-   4. A refused report, `status: blocked`, or `ok: false`: write the concerns or problems with
+   4. `ok: false` with a `handoff lead` problem: the row decides, so write its value on the plan's
+      `- lead:` line and run `plan-check` again. When the plan or the planner's `concerns` asks for
+      `headless`, show the user that in one line, with what it means (`references/handoff-block.md`);
+      without their yes the slice goes on as `agent`.
+   5. A refused report, `status: blocked`, or `ok: false` otherwise: write the concerns or problems with
       the Write tool to `<scratchpad>/blocked-<id>.txt`, then run
       `STATE set slice <id> lead-id= --blocked-from "<scratchpad>/blocked-<id>.txt"`, which writes
       its own Log line, then make the bookkeeping commit. The slice stays unplanned, and the
       user may sit in on it.
-   5. Launch the next waiting planner from step 3, if any.
+   6. Launch the next waiting planner from step 3, if any.
 
    A repeated report, and every count of slices in chat: `run-loop.md` in this folder, part "A lead's report",
    paragraphs "A repeated report" and "Slice counts in chat".
@@ -183,7 +191,7 @@ per session): kickoffs and reports go there, and the orchestrator never reads a 
 7. **Never:**
    - answer a slice's open question yourself beyond its `Recommended:`;
    - spawn a planner for a sit-in slice;
-   - edit a spec or a plan a planner or a sit-in session wrote;
+   - edit a spec or a plan a planner or a sit-in session wrote, its `- lead:` line apart (step 5.4);
    - commit anything but the state file and the files step 5 names;
    - start a planner on a model other than `roles.planner` from `STATE models show --slug <slug>`.
 
@@ -193,7 +201,7 @@ Run §9 step 1 reads this section after it has launched the leads of `dispatch`.
 the `plan_now` list of `STATE dispatch` (empty unless the run may start one: start none then),
 in the same loop turn, start its planner exactly as step 3 does: `STATE set slice <id> lead-id=plan-<id>`,
 the bookkeeping commit, `STATE agent start plan-<id> --role planner --subject <id>`,
-`STATE kickoff planner <id> --prompt-to <runfiles>/plan-<id>.md` (headless: `--out`), and the
+`STATE kickoff planner <id> --prompt-to <runfiles>/plan-<id>.md` (`--out` where step 3 launches it headless), and the
 `Agent` call with the planner's model and agent type. For a later-wave slice the kickoff writes
 the `early plan <id>: trunk ...` read line itself and adds the lines naming the worktrees of the
 slices it waits on: make a bookkeeping commit after it. Never stop a running planner for a lead.
